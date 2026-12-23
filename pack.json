@@ -1,0 +1,22 @@
+{
+  "packId": "com.mochyy.pack.smooth.lyrics",
+  "name": "Smooth Lyrics",
+  "version": "1.0.0",
+  "versionCode": 1,
+  "description": "Multi-source word/syllable-synced lyrics provider (YouLyPlus, Apple Music, lrc.red, NetEase, KuGou, SimpMusic, LrcLib) with smart trailing word-timestamp clamping so Mochy's default swell effect never stretches across pauses.",
+  "author": "Community",
+  "moduleApiVersion": 4,
+  "providers": [
+    {
+      "id": "smooth-lyrics",
+      "name": "Smooth Lyrics",
+      "displayName": "Smooth Lyrics (Fixed Timing)",
+      "description": "Fetches word/syllable-synced lyrics and clamps stretched trailing word end times before pauses. Zero UI changes.",
+      "entryClass": "com.mochyy.mochymusic.module.smoothlyrics.SmoothLyricsModule",
+      "capabilities": ["lyrics"],
+      "defaultPriority": 95,
+      "requiresAccount": false,
+      "enabledByDefault": true
+    }
+  ]
+}
