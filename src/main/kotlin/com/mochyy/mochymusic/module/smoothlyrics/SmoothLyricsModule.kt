@@ -602,7 +602,7 @@ class SmoothLyricsModule : LyricsModule, ModuleFields {
         if (h != null) {
             val resp = h.http(HttpRequest(url = url, headers = allHeaders))
             if (resp.code !in 200..299) return@runCatching null
-            resp.body
+            resp.body.decodeToString()
         } else {
             val conn = URI(url).toURL().openConnection() as HttpURLConnection
             conn.connectTimeout = 5000
