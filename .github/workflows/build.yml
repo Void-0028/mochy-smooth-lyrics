@@ -1,0 +1,58 @@
+name: Build & Release Mochy Smooth Lyrics Pack
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout module
+        uses: actions/checkout@v4
+        with:
+          path: module
+
+      - name: Checkout Mochy-Music
+        uses: actions/checkout@v4
+        with:
+          repository: realidkroo/Mochy-Music
+          path: mochy
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - name: Ensure debug keystore exists
+        run: |
+          mkdir -p ~/.android
+          if [ ! -f ~/.android/debug.keystore ]; then
+            keytool -genkey -v -keystore ~/.android/debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+      - name: Compile real .mochypck inside Mochy-Music workspace
+        run: |
+          cp -r module mochy/modules/smooth-lyrics
+          cp -r module/pack mochy/modules/smooth-lyrics-pack
+          cp module/pack.json mochy/modules/smooth-lyrics-pack/pack.json
+          echo 'include(":modules:api")' >> mochy/settings.gradle.kts
+          echo 'include(":modules:bridge")' >> mochy/settings.gradle.kts
+          echo 'include(":modules:pack")' >> mochy/settings.gradle.kts
+          echo 'include(":modules:smooth-lyrics")' >> mochy/settings.gradle.kts
+          echo 'include(":modules:smooth-lyrics-pack")' >> mochy/settings.gradle.kts
+          cd mochy
+          ./gradlew :modules:smooth-lyrics-pack:compileMochyPackDebug --no-daemon --no-configuration-cache
+
+      - name: Publish to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.0-${{ github.run_number }}
+          name: Smooth Lyrics v1.0.0-${{ github.run_number }}
+          files: mochy/modules/smooth-lyrics-pack/build/outputs/mochy-smooth-lyrics.mochypck
+          generate_release_notes: true
