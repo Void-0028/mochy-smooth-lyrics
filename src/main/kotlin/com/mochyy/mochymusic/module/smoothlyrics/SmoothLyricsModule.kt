@@ -1,6 +1,10 @@
 package com.mochyy.mochymusic.module.smoothlyrics
 
+import com.mochyy.mochymusic.module.FieldKind
+import com.mochyy.mochymusic.module.HttpRequest
 import com.mochyy.mochymusic.module.LyricsModule
+import com.mochyy.mochymusic.module.ModuleField
+import com.mochyy.mochymusic.module.ModuleFields
 import com.mochyy.mochymusic.module.ModuleHost
 import com.mochyy.mochymusic.module.ModuleInfo
 import com.mochyy.mochymusic.module.TrackQuery
@@ -29,13 +33,38 @@ import java.net.URLEncoder
  * trailing word timestamps never cause Mochy's default swell effect to
  * linger across pauses. Zero UI changes.
  */
-class SmoothLyricsModule : LyricsModule {
+class SmoothLyricsModule : LyricsModule, ModuleFields {
     override val info = ModuleInfo(
         id = "smooth-lyrics",
         name = "Smooth Lyrics (Fixed Timing)",
-        description = "8-source word/syllable-synced lyrics with trailing word-timestamp clamping (zero UI changes).",
-        version = "1.0.0",
+        description = "13-source word/syllable-synced lyrics with trailing word-timestamp clamping (zero UI changes).",
+        version = "1.0.1",
         author = "Community",
+        sourceUrl = "https://github.com/Void-0028/mochy-smooth-lyrics",
+    )
+
+    override val fields: List<ModuleField> = listOf(
+        ModuleField(
+            id = "apple_music_media_user_token",
+            label = "Apple Music Media-User-Token",
+            kind = FieldKind.Text,
+            hint = "Paste media-user-token cookie",
+            description = "Optional. Enables direct official Apple Music syllable-synced TTML lyrics.",
+        ),
+        ModuleField(
+            id = "apple_music_dev_token",
+            label = "Apple Music Developer Token",
+            kind = FieldKind.Text,
+            hint = "Paste Apple Music JWT developer token",
+            description = "Optional. Used together with Media-User-Token for direct Apple Music lyrics.",
+        ),
+        ModuleField(
+            id = "spotify_sp_dc",
+            label = "Spotify sp_dc Cookie",
+            kind = FieldKind.Text,
+            hint = "Paste sp_dc cookie (optional)",
+            description = "Stored securely for future Spotify line-synced fallback.",
+        ),
     )
 
     private val json = Json { ignoreUnknownKeys = true }
@@ -44,6 +73,12 @@ class SmoothLyricsModule : LyricsModule {
 
     override fun attach(host: ModuleHost) {
         this.host = host
+    }
+
+    override fun onFields(values: Map<String, String>) {
+        values["apple_music_media_user_token"]?.let { SmoothLyricsConfig.appleMusicMediaUserToken = it }
+        values["apple_music_dev_token"]?.let { SmoothLyricsConfig.appleMusicDevToken = it }
+        values["spotify_sp_dc"]?.let { SmoothLyricsConfig.spotifySpDc = it }
     }
 
     override suspend fun lyrics(track: TrackQuery): String? {
@@ -559,13 +594,23 @@ class SmoothLyricsModule : LyricsModule {
     }
 
     private fun httpGet(url: String, headers: Map<String, String> = emptyMap()): String? = runCatching {
-        val conn = URI(url).toURL().openConnection() as HttpURLConnection
-        conn.connectTimeout = 5000
-        conn.readTimeout = 7000
-        conn.setRequestProperty("User-Agent", "MochySmoothLyrics/1.0")
-        for ((k, v) in headers) conn.setRequestProperty(k, v)
-        if (conn.responseCode !in 200..299) return@runCatching null
-        conn.inputStream.bufferedReader().use { it.readText() }
+        val h = host
+        val allHeaders = buildMap {
+            put("User-Agent", h?.userAgent ?: "MochySmoothLyrics/1.0")
+            putAll(headers)
+        }
+        if (h != null) {
+            val resp = h.http(HttpRequest(url = url, headers = allHeaders))
+            if (resp.code !in 200..299) return@runCatching null
+            resp.body
+        } else {
+            val conn = URI(url).toURL().openConnection() as HttpURLConnection
+            conn.connectTimeout = 5000
+            conn.readTimeout = 7000
+            for ((k, v) in allHeaders) conn.setRequestProperty(k, v)
+            if (conn.responseCode !in 200..299) return@runCatching null
+            conn.inputStream.bufferedReader().use { it.readText() }
+        }
     }.getOrNull()
 
     private fun enc(s: String): String = URLEncoder.encode(s, "UTF-8")
