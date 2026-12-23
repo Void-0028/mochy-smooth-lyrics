@@ -1,6 +1,7 @@
 package com.mochyy.mochymusic.module.smoothlyrics
 
 import com.mochyy.mochymusic.module.LyricsModule
+import com.mochyy.mochymusic.module.ModuleHost
 import com.mochyy.mochymusic.module.ModuleInfo
 import com.mochyy.mochymusic.module.TrackQuery
 import kotlinx.serialization.json.Json
@@ -39,7 +40,14 @@ class SmoothLyricsModule : LyricsModule {
 
     private val json = Json { ignoreUnknownKeys = true }
 
-    override fun lyrics(query: TrackQuery): String? {
+    private var host: ModuleHost? = null
+
+    override fun attach(host: ModuleHost) {
+        this.host = host
+    }
+
+    override suspend fun lyrics(track: TrackQuery): String? {
+        val query = track
         val title = query.title.trim()
         val artist = query.artists.firstOrNull()?.trim().orEmpty()
         val album = query.album?.trim()
