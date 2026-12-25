@@ -158,7 +158,7 @@ object HybridRomanizer {
             if (mode == Mode.AUTO && online == null) usedFallback = true
             val romanized = (online ?: offlineTransliterate(line.text)).trim()
             if (romanized.isEmpty() || romanized == line.text) return@mapIndexed line
-            val newWords = remapWords(line.words, romanized)
+            val newWords = remapWordsToRomanized(line.words, line.text, romanized)
             line.copy(text = romanized, words = newWords)
         }
         return RomanizeResult(out, usedOfflineFallback = usedFallback)
@@ -232,29 +232,85 @@ object HybridRomanizer {
 
     private fun enc(s: String): String = URLEncoder.encode(s, "UTF-8")
 
-    private fun remapWords(
+    /**
+     * Remaps original syllable/word timestamps onto [romanizedLine] tokens without fake
+     * linear smearing:
+     * - For spaced scripts with identical token counts, keeps exact 1-to-1 timestamps.
+     * - For unspaced CJK/Thai (even if counts happen to coincide!) or merged/split words,
+     *   projects tokens through a piecewise-linear CDF over the real (startSec, endSec)
+     *   intervals weighted by [LyricsTimingFixer.sungLength] so real pauses and tempo stay intact.
+     */
+    fun remapWordsToRomanized(
         origWords: List<LyricsTimingFixer.Word>,
+        origText: String,
         romanizedLine: String,
     ): List<LyricsTimingFixer.Word> {
         if (origWords.isEmpty()) return emptyList()
         val tokens = romanizedLine.split(WHITESPACE_REGEX).filter { it.isNotEmpty() }
         if (tokens.isEmpty()) return emptyList()
-        if (tokens.size == origWords.size) {
+
+        val hasUnspaced = LyricsConverter.hasUnspacedScript(origText) ||
+            origWords.any { LyricsConverter.hasUnspacedScript(it.text) }
+        if (!hasUnspaced && tokens.size == origWords.size) {
             return tokens.mapIndexed { i, tok ->
                 LyricsTimingFixer.Word(tok, origWords[i].startSec, origWords[i].endSec)
             }
         }
-        val start = origWords.first().startSec
-        val end = maxOf(start + 0.06, origWords.last().endSec)
-        val totalChars = tokens.sumOf { it.length.coerceAtLeast(1) }.toDouble()
-        var cursor = start
-        return tokens.mapIndexed { i, tok ->
-            val share = tok.length.coerceAtLeast(1) / totalChars
-            val wEnd = if (i == tokens.lastIndex) end else (cursor + (end - start) * share)
-            LyricsTimingFixer.Word(tok, cursor, maxOf(cursor + 0.015, wEnd)).also {
-                cursor = wEnd
-            }
+
+        // Build cumulative phonetic-weight intervals mapped onto the real sung timestamps
+        val sortedOrig = origWords.sortedBy { it.startSec }
+        val weights = DoubleArray(sortedOrig.size) { i -> LyricsTimingFixer.sungLength(sortedOrig[i].text) }
+        val cumStarts = DoubleArray(sortedOrig.size)
+        val cumEnds = DoubleArray(sortedOrig.size)
+        var acc = 0.0
+        for (i in sortedOrig.indices) {
+            cumStarts[i] = acc
+            acc += weights[i]
+            cumEnds[i] = acc
         }
+        val totalWeight = acc.coerceAtLeast(1.0)
+
+        fun timeAt(pos: Double, preferNextAtBoundary: Boolean): Double {
+            val p = pos.coerceIn(0.0, totalWeight)
+            for (i in sortedOrig.indices) {
+                val cs = cumStarts[i]
+                val ce = cumEnds[i]
+                val inside = if (preferNextAtBoundary && i < sortedOrig.lastIndex) p < ce else p <= ce
+                if (inside) {
+                    val w = sortedOrig[i]
+                    val ws = w.startSec
+                    val we = maxOf(ws + 0.015, w.endSec)
+                    val frac = ((p - cs) / (ce - cs).coerceAtLeast(1e-6)).coerceIn(0.0, 1.0)
+                    return ws + (we - ws) * frac
+                }
+            }
+            val last = sortedOrig.last()
+            return maxOf(last.startSec + 0.015, last.endSec)
+        }
+
+        val totalChars = tokens.sumOf { it.length.coerceAtLeast(1) }.toDouble()
+        var charAcc = 0.0
+        var prevEnd = 0.0
+        val out = ArrayList<LyricsTimingFixer.Word>(tokens.size)
+        for (i in tokens.indices) {
+            val tok = tokens[i]
+            val fStart = (charAcc / totalChars) * totalWeight
+            charAcc += tok.length.coerceAtLeast(1)
+            val fEnd = if (i == tokens.lastIndex) totalWeight else (charAcc / totalChars) * totalWeight
+            val rawStart = timeAt(fStart, preferNextAtBoundary = true)
+            val rawEnd = timeAt(fEnd, preferNextAtBoundary = false)
+            val start = if (i == 0) rawStart else maxOf(rawStart, prevEnd + 0.005)
+            val end = maxOf(start + 0.015, rawEnd)
+            out.add(LyricsTimingFixer.Word(tok, start, end))
+            prevEnd = end
+        }
+        // Keep the last token aligned without extending past the final syllable end
+        val lastOrigEnd = maxOf(sortedOrig.last().startSec + 0.015, sortedOrig.last().endSec)
+        if (out.size >= 2 && out.last().endSec > lastOrigEnd + 0.005) {
+            val clampedLastStart = minOf(out.last().startSec, maxOf(out.first().startSec, lastOrigEnd - 0.015))
+            out[out.lastIndex] = out.last().copy(startSec = clampedLastStart, endSec = maxOf(clampedLastStart + 0.015, lastOrigEnd))
+        }
+        return out
     }
 
     /** Instant (<5ms) offline phonetic transliteration fallback. */

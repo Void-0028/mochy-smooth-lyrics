@@ -39,18 +39,16 @@ import kotlin.math.abs
 import kotlin.math.roundToLong
 
 /**
- * Smooth Lyrics v3.5.0
+ * Smooth Lyrics v3.5.1
  *
- * Full audit fixes:
- * - Fixed single-word pipe timing lines (<Uh:105.836:106.538>) that lacked '|' and broke both
- *   romanizeFormattedLyrics() and syncTierOf().
- * - Fixed Deezer partial word-sync dropping lines (e.g. Perfect: 35 word lines vs 54 synced lines):
- *   now merges missing lines from synchronizedLines by timestamp proximity.
- * - Fixed primary-artist extraction when Mochy passes comma-joined artist strings into TrackQuery.
- * - Fixed LrcLib /api/get album-mismatch 404s by retrying without album_name.
- * - Fixed Apple Music HTML/JS scraping Accept header (text/html vs application/json).
- * - Fixed 30m cache poisoning when Google dt=rm temporarily falls back offline (uses 15s TTL).
- * - Fixed HTML numeric entities (&#NNN; / &#xHHH;) and partial word-sync ranking in Smooth Auto.
+ * Fixes:
+ * - Unspaced CJK/Thai syllable preservation in ALL 5 parsers (stops Japanese/Chinese/Thai
+ *   lines from collapsing into 1 giant word and sweeping linearly across the whole line).
+ * - Piecewise-linear CDF romanization timing remapper (stops fake linear char-length sync
+ *   when Google dt=rm splits/joins words, and stops scrambled 1-to-1 zipping on CJK).
+ * - Strict multi-word sync grading (1-word lines never inflate a song into tier 3 Word-Synced).
+ * - Nested TTML <span> offset bug fix, expanded NetEase/KuGou credit filtering, and
+ *   multi-timestamp standard LRC expansion when auto-romanizing.
  */
 class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, ModuleArt {
     override val adds: Set<ModuleFeature> = setOf(ModuleFeature.Lyrics)
@@ -61,7 +59,7 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
         id = "smooth-lyrics",
         name = "Smooth Lyrics (Multi-Source)",
         description = "Parallel auto-picker + 15 individual providers with raw script-consensus guard, keyless single-call romanization, fixed word end times, and instant switch caching.",
-        version = "3.5.0",
+        version = "3.5.1",
         author = "Community",
         sourceUrl = "https://github.com/Void-0028/mochy-smooth-lyrics",
     )
@@ -510,7 +508,8 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
                 out.add(prefix + romText)
                 val next = lines.getOrNull(i + 1)?.trim()
                 if (next != null && isPipeWordLine(next)) {
-                    out.add(remapPipeTimingLine(next, romText))
+                    val origBody = headers.firstOrNull { it.first == i }?.third ?: lines[i]
+                    out.add(remapPipeTimingLine(next, origBody, romText))
                     i += 2
                     continue
                 }
@@ -522,7 +521,7 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
         return out.joinToString("\n").takeIf { it.isNotBlank() } to romResult.usedOfflineFallback
     }
 
-    private fun remapPipeTimingLine(pipeLine: String, romText: String): String {
+    private fun remapPipeTimingLine(pipeLine: String, origText: String, romText: String): String {
         val inner = pipeLine.removePrefix("<").removeSuffix(">")
         val origTokens = inner.split('|').mapNotNull { seg ->
             val parts = seg.split(':')
@@ -532,25 +531,9 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
             LyricsTimingFixer.Word(parts[0], s, e)
         }
         if (origTokens.isEmpty()) return pipeLine
-        val romTokens = romText.split(WHITESPACE_REGEX).filter { it.isNotEmpty() }
-        if (romTokens.isEmpty()) return pipeLine
-        val mapped = if (romTokens.size == origTokens.size) {
-            romTokens.mapIndexed { idx, tok -> tok to origTokens[idx] }
-        } else {
-            val start = origTokens.first().startSec
-            val end = maxOf(start + 0.06, origTokens.last().endSec)
-            val totalChars = romTokens.sumOf { it.length.coerceAtLeast(1) }.toDouble()
-            var cursor = start
-            romTokens.mapIndexed { idx, tok ->
-                val share = tok.length.coerceAtLeast(1) / totalChars
-                val wEnd = if (idx == romTokens.lastIndex) end else cursor + (end - start) * share
-                val w = LyricsTimingFixer.Word(tok, cursor, maxOf(cursor + 0.015, wEnd))
-                cursor = wEnd
-                tok to w
-            }
-        }
-        val safe = mapped.mapNotNull { (tok, w) ->
-            val clean = LyricsTimingFixer.normalizeSpaces(tok.replace('|', ' ').replace('<', ' ').replace('>', ' '))
+        val mapped = HybridRomanizer.remapWordsToRomanized(origTokens, origText, romText)
+        val safe = mapped.mapNotNull { w ->
+            val clean = LyricsTimingFixer.normalizeSpaces(w.text.replace('|', ' ').replace('<', ' ').replace('>', ' '))
                 .let { if (':' in it) it.trim(':') else it }.trim()
             if (clean.isEmpty() || ':' in clean) return@mapNotNull null
             "$clean:${String.format(java.util.Locale.US, "%.3f", w.startSec)}:${String.format(java.util.Locale.US, "%.3f", w.endSec)}"
@@ -560,10 +543,13 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
 
     private fun isPipeWordLine(line: String): Boolean = PIPE_WORD_LINE_REGEX.matches(line)
 
+    private fun isMultiWordPipeLine(line: String): Boolean = '|' in line && isPipeWordLine(line)
+
+    /** Matches Mochy's LyricsUtils.syncKind: only true multi-word lines count toward word-synced tier 3. */
     private fun syncTierOf(text: String): Int {
         val lines = text.lines().map { it.trim() }.filter { it.isNotEmpty() }
-        val pipeWordLines = lines.count { isPipeWordLine(it) }
-        if (pipeWordLines >= 3) return 3
+        val multiWordLines = lines.count { isMultiWordPipeLine(it) }
+        if (multiWordLines >= 3) return 3
         val syncedLines = lines.count { SYNCED_LINE_START_REGEX.containsMatchIn(it) }
         if (syncedLines >= 3) return 2
         return 1
@@ -571,10 +557,10 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
 
     private fun wordCoveragePercent(text: String): Int {
         val lines = text.lines().map { it.trim() }.filter { it.isNotEmpty() }
-        val pipeWordLines = lines.count { isPipeWordLine(it) }
+        val multiWordLines = lines.count { isMultiWordPipeLine(it) }
         val syncedLines = lines.count { SYNCED_LINE_START_REGEX.containsMatchIn(it) }
         if (syncedLines == 0) return 0
-        return ((pipeWordLines * 100) / syncedLines).coerceIn(0, 100)
+        return ((multiWordLines * 100) / syncedLines).coerceIn(0, 100)
     }
 
     private fun buildRawCacheKey(providerId: String, track: TrackQuery): String {
@@ -647,12 +633,18 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
     }
 
     private fun parseStandardLrcLines(lrc: String): List<LyricsTimingFixer.LyricLine> {
-        return lrc.lines().mapNotNull { raw ->
-            val m = STANDARD_LRC_REGEX.matchEntire(raw.trim()) ?: return@mapNotNull null
-            val sec = m.groupValues[1].toDouble() * 60.0 + m.groupValues[2].toDouble()
-            val text = m.groupValues[3].trim()
-            if (text.isEmpty()) null else LyricsTimingFixer.LyricLine(sec, text)
+        val out = mutableListOf<LyricsTimingFixer.LyricLine>()
+        for (raw in lrc.lines()) {
+            val trimmed = raw.trim()
+            val prefixMatch = LRC_TIME_PREFIX_REGEX.find(trimmed) ?: continue
+            val text = trimmed.substring(prefixMatch.range.last + 1).trim()
+            if (text.isEmpty()) continue
+            for (tm in LRC_SINGLE_TIME_REGEX.findAll(prefixMatch.value)) {
+                val sec = tm.groupValues[1].toDouble() * 60.0 + tm.groupValues[2].toDouble()
+                out.add(LyricsTimingFixer.LyricLine(sec, text))
+            }
         }
+        return out.sortedBy { it.startSec }
     }
 
     private fun cleanTrackTitle(title: String): String = title
@@ -1707,7 +1699,8 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
         private val APPLE_INDEX_JS_REGEX = Regex("""/assets/index(?:-legacy)?[~-][a-zA-Z0-9_-]+\.js""")
         private val APPLE_JWT_REGEX = Regex("""eyJ[a-zA-Z0-9_-]+\.eyJ[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+""")
         private val LRC_TIME_PREFIX_REGEX = Regex("""^(?:\[\d{1,2}:\d{2}(?:\.\d{1,3})?\])+""")
-        private val QQ_CREDIT_REGEX = Regex("""^(?:(?:Lyrics|Composed|Arranged|Produced|Mixed|Mastered|Vocal|Music|Words)\s+by\s*[:：]|(?:作?词|作?曲|编曲|制作人?|混音|母带|录音|监制|发行|出品|OP|SP)\s*[:：])""", RegexOption.IGNORE_CASE)
+        private val LRC_SINGLE_TIME_REGEX = Regex("""\[(\d{1,2}):(\d{2}(?:\.\d{1,3})?)\]""")
+        private val QQ_CREDIT_REGEX = Regex("""^(?:(?:Written|Lyrics|Composed|Arranged|Produced|Mixed|Mastered|Recorded|Vocal|Vocals|Music|Words|Original|Translated)\s+by\s*[:：]|(?:作?词|作?曲|编曲|制作人?|附加制作|混音师?|母带|录音(?:师)?|监制|统筹|发行|出品|企划|人声|和声|[\u4E00-\u9FFF]{0,6}(?:吉他|管风琴|提琴|工程师|助理)|贝斯|鼓|长笛|单簧管|打击乐|钢琴|键盘|OP|SP)\s*[:：])""", RegexOption.IGNORE_CASE)
         private val GENIUS_CONTAINER_OPEN_REGEX = Regex("""<div\b[^>]*data-lyrics-container="true"[^>]*>""", RegexOption.IGNORE_CASE)
         private val GENIUS_EXCLUDE_OPEN_REGEX = Regex("""<div\b[^>]*data-exclude-from-selection="true"[^>]*>""", RegexOption.IGNORE_CASE)
         private val DIV_TAG_REGEX = Regex("""<(/?)div\b[^>]*>""", RegexOption.IGNORE_CASE)

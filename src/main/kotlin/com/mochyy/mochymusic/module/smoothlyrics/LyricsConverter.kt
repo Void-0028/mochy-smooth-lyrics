@@ -11,17 +11,15 @@ import java.util.zip.Inflater
  * Parses TTML XML, LyricsPlus/YouLyPlus v2 JSON, NetEase YRC, KuGou KRC,
  * and enhanced LRC into [LyricsTimingFixer.LyricLine] objects.
  *
- * Key v3.5.0 bug fixes:
- * - Reset pendingEnd / wEnd inside flushWord() / flush() in ALL 4 syllable parsers
- *   so an earlier word's endTime never bleeds forward across subsequent words.
- * - Skip whitespace-only syllable tokens AFTER flushing so spaces never overwrite
- *   the next word's startSec.
- * - Depth-aware TTML <span> walker: preserves nested ttm:role="x-bg" backing vocals
- *   as separate {bg} lines and skips x-translation / x-roman subtrees cleanly.
- * - Lookahead regexes in NetEase YRC / KuGou KRC / enhanced LRC so literal "(" or "<"
- *   inside lyric text never truncates words, and preserves untimed/leading-text lines.
- * - Full numeric HTML entity decoding (&#NNN; / &#xHHH; / &nbsp;) + \u00A0 normalization.
- * - Inflater.end() in finally block to avoid native zlib leaks on corrupt KRC payloads.
+ * v3.5.1 fixes:
+ * - Unspaced-script-aware [WordAssembler] shared by ALL 5 parsers: preserves real
+ *   per-syllable timings for Japanese/Chinese/Thai (matching Mochy's UnspacedScripts)
+ *   instead of collapsing entire CJK lines into 1 giant word!
+ * - Fixed TTML nested outer-<span> coordinate mismatch (tracks spaceBefore from each
+ *   parent's own container string instead of slicing the wrong outer string).
+ * - Expanded credit filtering across NetEase YRC and KuGou KRC (filters Chinese
+ *   production/instrument credits and "Written by：" headers without touching real lyrics).
+ * - Keeps pendingEnd reset, lookahead regexes, numeric HTML entities, and Inflater.end().
  */
 object LyricsConverter {
     private val json = Json { ignoreUnknownKeys = true }
@@ -39,7 +37,10 @@ object LyricsConverter {
     private val YRC_WORD_REGEX = Regex("""\((\d+),(\d+),\d+\)(.*?)(?=\(\d+,\d+,\d+\)|$)""")
     private val KRC_LINE_REGEX = Regex("""^\[(\d+),(\d+)\](.*)$""")
     private val KRC_WORD_REGEX = Regex("""<(\d+),(\d+),\d+>(.*?)(?=<\d+,\d+,\d+>|$)""")
-    private val KRC_CREDIT_REGEX = Regex("""^(?:(?:Lyrics|Composed|Arranged|Produced|Mixed|Mastered|Vocal|Music|Words)\s+by\s*[:：]|(?:作?词|作?曲|编曲|制作人?|混音|母带|录音|监制|发行|出品|OP|SP)\s*[:：])""", RegexOption.IGNORE_CASE)
+    private val CREDIT_LINE_REGEX = Regex(
+        """^(?:(?:Written|Lyrics|Composed|Arranged|Produced|Mixed|Mastered|Recorded|Vocal|Vocals|Music|Words|Original|Translated)\s+by\s*[:：]|(?:作?词|作?曲|编曲|制作人?|附加制作|混音师?|母带|录音(?:师)?|监制|统筹|发行|出品|企划|人声|和声|[\u4E00-\u9FFF]{0,6}(?:吉他|管风琴|提琴|工程师|助理)|贝斯|鼓|长笛|单簧管|打击乐|钢琴|键盘|OP|SP)\s*[:：])""",
+        RegexOption.IGNORE_CASE,
+    )
 
     private val KRC_KEY = byteArrayOf(
         0x40, 0x47, 0x61, 0x77, 0x5E, 0x32, 0x74, 0x47,
@@ -53,6 +54,89 @@ object LyricsConverter {
         val endOffset: Int,
     )
 
+    private data class FlatSpan(
+        val attrs: Map<String, String>,
+        val body: String,
+        val spaceBefore: Boolean,
+    )
+
+    /**
+     * Assembles syllable/character pieces into words while keeping:
+     * - Spaced scripts (Latin, Indic, Hangul, Cyrillic, Arabic, etc.) merged inside each word
+     *   and split on whitespace.
+     * - Unspaced scripts (Han, Hiragana, Katakana, Thai — matching Mochy's LyricsUtils.UnspacedScripts)
+     *   kept as separate timed pieces WITHOUT inserting bogus spaces between them!
+     */
+    private class WordAssembler {
+        val words = mutableListOf<LyricsTimingFixer.Word>()
+        val lineText = StringBuilder()
+        private var buf = StringBuilder()
+        private var wStart: Double? = null
+        private var wEnd = 0.0
+        private var bufJoinWithSpace = false
+        private var pendingSpace = false
+
+        fun add(rawPiece: String, startSec: Double, endSec: Double, spaceBefore: Boolean = false) {
+            if (rawPiece.isEmpty()) return
+            val startsWithSpace = rawPiece.first().isWhitespace()
+            val endsWithSpace = rawPiece.last().isWhitespace()
+            if (spaceBefore || startsWithSpace) {
+                flush(nextHasSpace = true)
+            }
+            val piece = rawPiece.trim()
+            if (piece.isEmpty()) {
+                pendingSpace = true
+                return
+            }
+            if (buf.isNotEmpty() && piece.first() !in "。、！？…」』）,.:;!?)" && (isUnspacedChar(buf.last()) || isUnspacedChar(piece.first()))) {
+                flush(nextHasSpace = false)
+            }
+            if (wStart == null) {
+                wStart = startSec
+                bufJoinWithSpace = pendingSpace
+                pendingSpace = false
+            }
+            buf.append(piece)
+            val safeEnd = maxOf(startSec, endSec)
+            wEnd = if (wEnd == 0.0) safeEnd else maxOf(wEnd, safeEnd)
+            if (endsWithSpace) {
+                flush(nextHasSpace = true)
+            }
+        }
+
+        fun finish(): Pair<String, List<LyricsTimingFixer.Word>> {
+            flush(nextHasSpace = false)
+            return LyricsTimingFixer.normalizeSpaces(lineText.toString()) to words
+        }
+
+        private fun flush(nextHasSpace: Boolean) {
+            val t = LyricsTimingFixer.normalizeSpaces(buf.toString())
+            val s = wStart
+            if (t.isNotEmpty() && s != null) {
+                if (lineText.isNotEmpty() && bufJoinWithSpace) {
+                    lineText.append(' ')
+                }
+                lineText.append(t)
+                words.add(LyricsTimingFixer.Word(t, s, maxOf(s + 0.02, wEnd)))
+            }
+            buf = StringBuilder()
+            wStart = null
+            wEnd = 0.0
+            bufJoinWithSpace = false
+            if (nextHasSpace) pendingSpace = true
+        }
+    }
+
+    fun isUnspacedChar(ch: Char): Boolean {
+        val sc = Character.UnicodeScript.of(ch.code)
+        return sc == Character.UnicodeScript.HAN ||
+            sc == Character.UnicodeScript.HIRAGANA ||
+            sc == Character.UnicodeScript.KATAKANA ||
+            sc == Character.UnicodeScript.THAI
+    }
+
+    fun hasUnspacedScript(text: String): Boolean = text.any(::isUnspacedChar)
+
     fun parseTtml(ttml: String): List<LyricsTimingFixer.LyricLine> {
         val out = mutableListOf<LyricsTimingFixer.LyricLine>()
         for (pm in P_TAG_REGEX.findAll(ttml)) {
@@ -63,6 +147,8 @@ object LyricsConverter {
             val agent = attrs["ttm:agent"]?.takeIf { it.isNotBlank() }
             val isBg = attrs["ttm:role"]?.equals("x-bg", ignoreCase = true) == true
 
+            val leadFlat = mutableListOf<FlatSpan>()
+            val bgSpans = mutableListOf<SpanNode>()
             val topSpans = extractTopLevelSpans(body)
             if (topSpans.isEmpty()) {
                 val text = LyricsTimingFixer.normalizeSpaces(decodeEntities(ANY_TAG_REGEX.replace(body, "")))
@@ -72,36 +158,18 @@ object LyricsConverter {
                 continue
             }
 
-            // Collect lead spans and any nested x-bg spans separately so neither gets dropped or mangled
-            val leadSpans = mutableListOf<SpanNode>()
-            val bgSpans = mutableListOf<SpanNode>()
-            for (sp in topSpans) {
-                val role = sp.attrs["ttm:role"]?.lowercase()
-                when {
-                    role == "x-translation" || role == "x-roman" -> continue
-                    role == "x-bg" -> bgSpans.add(sp)
-                    sp.body.contains("<span", ignoreCase = true) -> {
-                        val children = extractTopLevelSpans(sp.body)
-                        for (ch in children) {
-                            val cr = ch.attrs["ttm:role"]?.lowercase()
-                            if (cr == "x-translation" || cr == "x-roman") continue
-                            if (cr == "x-bg") bgSpans.add(ch) else leadSpans.add(ch)
-                        }
-                    }
-                    else -> leadSpans.add(sp)
-                }
-            }
+            collectSpans(body, topSpans, inheritedSpace = false, leadFlat, bgSpans)
+            buildLineFromFlatSpans(leadFlat, pBegin, pEnd, agent, isBg)?.let(out::add)
 
-            buildLineFromSpans(body, leadSpans, pBegin, pEnd, agent, isBg)?.let(out::add)
             for (bg in bgSpans) {
                 val bgBegin = bg.attrs["begin"]?.let(::parseTimeSec) ?: pBegin
                 val bgEnd = bg.attrs["end"]?.let(::parseTimeSec) ?: pEnd
-                val innerSpans = extractTopLevelSpans(bg.body).filter {
-                    val r = it.attrs["ttm:role"]?.lowercase()
-                    r != "x-translation" && r != "x-roman"
-                }
-                if (innerSpans.isNotEmpty()) {
-                    buildLineFromSpans(bg.body, innerSpans, bgBegin, bgEnd, agent, isBg = true)?.let(out::add)
+                val bgInnerTop = extractTopLevelSpans(bg.body)
+                if (bgInnerTop.isNotEmpty()) {
+                    val innerFlat = mutableListOf<FlatSpan>()
+                    val nestedBg = mutableListOf<SpanNode>()
+                    collectSpans(bg.body, bgInnerTop, inheritedSpace = false, innerFlat, nestedBg)
+                    buildLineFromFlatSpans(innerFlat, bgBegin, bgEnd, agent, isBg = true)?.let(out::add)
                 } else {
                     val bgText = LyricsTimingFixer.normalizeSpaces(decodeEntities(ANY_TAG_REGEX.replace(bg.body, "")))
                     if (bgText.isNotEmpty()) {
@@ -111,6 +179,44 @@ object LyricsConverter {
             }
         }
         return out
+    }
+
+    /**
+     * Flattens nested <span> containers while computing each span's true spaceBefore flag
+     * against its OWN parent container string (fixing the nested-span offset mismatch bug).
+     */
+    private fun collectSpans(
+        container: String,
+        nodes: List<SpanNode>,
+        inheritedSpace: Boolean,
+        leadOut: MutableList<FlatSpan>,
+        bgOut: MutableList<SpanNode>,
+    ) {
+        var lastEndIdx = -1
+        for ((idx, sp) in nodes.withIndex()) {
+            val role = sp.attrs["ttm:role"]?.lowercase()
+            val gapSpace = if (idx == 0) {
+                inheritedSpace
+            } else if (lastEndIdx >= 0 && lastEndIdx < sp.startOffset) {
+                container.substring(lastEndIdx, sp.startOffset).any { it.isWhitespace() || it == '\u00A0' }
+            } else {
+                false
+            }
+            when {
+                role == "x-translation" || role == "x-roman" -> Unit
+                role == "x-bg" -> bgOut.add(sp)
+                sp.body.contains("<span", ignoreCase = true) -> {
+                    val children = extractTopLevelSpans(sp.body)
+                    if (children.isNotEmpty()) {
+                        collectSpans(sp.body, children, gapSpace, leadOut, bgOut)
+                    } else {
+                        leadOut.add(FlatSpan(sp.attrs, sp.body, gapSpace))
+                    }
+                }
+                else -> leadOut.add(FlatSpan(sp.attrs, sp.body, gapSpace))
+            }
+            lastEndIdx = sp.endOffset
+        }
     }
 
     /** Walks balanced <span>...</span> pairs at depth 1 inside [container]. */
@@ -143,68 +249,23 @@ object LyricsConverter {
         return result
     }
 
-    private fun buildLineFromSpans(
-        container: String,
-        spans: List<SpanNode>,
+    private fun buildLineFromFlatSpans(
+        spans: List<FlatSpan>,
         pBegin: Double,
         pEnd: Double?,
         agent: String?,
         isBg: Boolean,
     ): LyricsTimingFixer.LyricLine? {
         if (spans.isEmpty()) return null
-        val words = mutableListOf<LyricsTimingFixer.Word>()
-        val lineText = StringBuilder()
-        var pendingText = StringBuilder()
-        var pendingStart: Double? = null
-        var pendingEnd = 0.0
-        var lastSpanEndIdx = -1
-
-        fun flushWord() {
-            val w = LyricsTimingFixer.normalizeSpaces(pendingText.toString())
-            val s = pendingStart
-            if (w.isNotEmpty() && s != null) {
-                if (lineText.isNotEmpty()) lineText.append(' ')
-                lineText.append(w)
-                words.add(LyricsTimingFixer.Word(w, s, maxOf(s + 0.02, pendingEnd)))
-            }
-            pendingText = StringBuilder()
-            pendingStart = null
-            pendingEnd = 0.0
-        }
-
+        val assembler = WordAssembler()
         for (sp in spans) {
             val wBegin = sp.attrs["begin"]?.let(::parseTimeSec) ?: continue
             val wEnd = sp.attrs["end"]?.let(::parseTimeSec) ?: pEnd ?: (wBegin + 0.4)
             val rawPiece = normalizeRawPiece(decodeEntities(ANY_TAG_REGEX.replace(sp.body, "")))
             if (rawPiece.isEmpty()) continue
-
-            val hasSpaceBefore = if (lastSpanEndIdx >= 0 && lastSpanEndIdx < sp.startOffset) {
-                val gap = container.substring(lastSpanEndIdx, sp.startOffset)
-                gap.any { it.isWhitespace() || it == '\u00A0' }
-            } else {
-                false
-            }
-            val startsWithSpace = rawPiece.first().isWhitespace()
-            val endsWithSpace = rawPiece.last().isWhitespace()
-            if (hasSpaceBefore || startsWithSpace) {
-                flushWord()
-            }
-            val piece = rawPiece.trim()
-            if (piece.isEmpty()) {
-                lastSpanEndIdx = sp.endOffset
-                continue
-            }
-            if (pendingStart == null) pendingStart = wBegin
-            pendingText.append(piece)
-            pendingEnd = if (pendingEnd == 0.0) wEnd else maxOf(pendingEnd, wEnd)
-            if (endsWithSpace) {
-                flushWord()
-            }
-            lastSpanEndIdx = sp.endOffset
+            assembler.add(rawPiece, wBegin, wEnd, spaceBefore = sp.spaceBefore)
         }
-        flushWord()
-
-        val fullText = LyricsTimingFixer.normalizeSpaces(lineText.toString())
+        val (fullText, words) = assembler.finish()
         if (fullText.isEmpty()) return null
         val lineStart = words.firstOrNull()?.startSec?.let { minOf(pBegin, it) } ?: pBegin
         return LyricsTimingFixer.LyricLine(lineStart, fullText, words, agent, isBg)
@@ -223,53 +284,25 @@ object LyricsConverter {
             val syllabus = obj["syllabus"]?.jsonArray
             if (syllabus.isNullOrEmpty()) {
                 val text = LyricsTimingFixer.normalizeSpaces(obj["text"]?.jsonPrimitive?.content.orEmpty())
-                if (text.isNotEmpty()) {
+                if (text.isNotEmpty() && !CREDIT_LINE_REGEX.containsMatchIn(text)) {
                     lines.add(LyricsTimingFixer.LyricLine(lineStartMs / 1000.0, text, emptyList(), agent, isBg))
                 }
                 continue
             }
 
-            val words = mutableListOf<LyricsTimingFixer.Word>()
-            val lineText = StringBuilder()
-            var buf = StringBuilder()
-            var wStart: Double? = null
-            var wEnd = 0.0
-
-            fun flush() {
-                val t = LyricsTimingFixer.normalizeSpaces(buf.toString())
-                val s = wStart
-                if (t.isNotEmpty() && s != null) {
-                    if (lineText.isNotEmpty()) lineText.append(' ')
-                    lineText.append(t)
-                    words.add(LyricsTimingFixer.Word(t, s, maxOf(s + 0.02, wEnd)))
-                }
-                buf = StringBuilder()
-                wStart = null
-                wEnd = 0.0
-            }
-
+            val assembler = WordAssembler()
             for (sEl in syllabus) {
                 val so = sEl.jsonObject
                 val st = (so["time"]?.jsonPrimitive?.content?.toDoubleOrNull() ?: lineStartMs) / 1000.0
                 val sd = (so["duration"]?.jsonPrimitive?.content?.toDoubleOrNull() ?: 300.0) / 1000.0
                 val rawText = normalizeRawPiece(so["text"]?.jsonPrimitive?.content.orEmpty())
                 if (rawText.isEmpty()) continue
-                val startsWithSpace = rawText.first().isWhitespace()
-                val endsWithSpace = rawText.last().isWhitespace()
-                if (startsWithSpace) flush()
-                val piece = rawText.trim()
-                if (piece.isEmpty()) continue
-                if (wStart == null) wStart = st
-                buf.append(piece)
-                val endVal = st + maxOf(0.0, sd)
-                wEnd = if (wEnd == 0.0) endVal else maxOf(wEnd, endVal)
-                if (endsWithSpace) flush()
+                assembler.add(rawText, st, st + maxOf(0.0, sd))
             }
-            flush()
-
+            val (assembledText, words) = assembler.finish()
             val fallbackText = LyricsTimingFixer.normalizeSpaces(obj["text"]?.jsonPrimitive?.content.orEmpty())
-            val text = LyricsTimingFixer.normalizeSpaces(lineText.toString()).ifEmpty { fallbackText }
-            if (text.isNotEmpty()) {
+            val text = assembledText.ifEmpty { fallbackText }
+            if (text.isNotEmpty() && !CREDIT_LINE_REGEX.containsMatchIn(text)) {
                 lines.add(LyricsTimingFixer.LyricLine(lineStartMs / 1000.0, text, words, agent, isBg))
             }
         }
@@ -287,49 +320,22 @@ object LyricsConverter {
             val matches = YRC_WORD_REGEX.findAll(body).toList()
             if (matches.isEmpty()) {
                 val plain = LyricsTimingFixer.normalizeSpaces(body)
-                if (plain.isNotEmpty()) out.add(LyricsTimingFixer.LyricLine(lineStartSec, plain))
+                if (plain.isNotEmpty() && !CREDIT_LINE_REGEX.containsMatchIn(plain)) {
+                    out.add(LyricsTimingFixer.LyricLine(lineStartSec, plain))
+                }
                 continue
             }
 
-            val words = mutableListOf<LyricsTimingFixer.Word>()
-            val lineText = StringBuilder()
-            var buf = StringBuilder()
-            var wStart: Double? = null
-            var wEnd = 0.0
-
-            fun flush() {
-                val t = LyricsTimingFixer.normalizeSpaces(buf.toString())
-                val s = wStart
-                if (t.isNotEmpty() && s != null) {
-                    if (lineText.isNotEmpty()) lineText.append(' ')
-                    lineText.append(t)
-                    words.add(LyricsTimingFixer.Word(t, s, maxOf(s + 0.02, wEnd)))
-                }
-                buf = StringBuilder()
-                wStart = null
-                wEnd = 0.0
-            }
-
+            val assembler = WordAssembler()
             for (wm in matches) {
                 val st = (wm.groupValues[1].toDoubleOrNull() ?: (lineStartSec * 1000.0)) / 1000.0
                 val sd = (wm.groupValues[2].toDoubleOrNull() ?: 250.0) / 1000.0
                 val rawText = normalizeRawPiece(wm.groupValues[3])
                 if (rawText.isEmpty()) continue
-                val startsWithSpace = rawText.first().isWhitespace()
-                val endsWithSpace = rawText.last().isWhitespace()
-                if (startsWithSpace) flush()
-                val piece = rawText.trim()
-                if (piece.isEmpty()) continue
-                if (wStart == null) wStart = st
-                buf.append(piece)
-                val endVal = st + maxOf(0.0, sd)
-                wEnd = if (wEnd == 0.0) endVal else maxOf(wEnd, endVal)
-                if (endsWithSpace) flush()
+                assembler.add(rawText, st, st + maxOf(0.0, sd))
             }
-            flush()
-
-            val text = LyricsTimingFixer.normalizeSpaces(lineText.toString())
-            if (text.isNotEmpty()) {
+            val (text, words) = assembler.finish()
+            if (text.isNotEmpty() && !CREDIT_LINE_REGEX.containsMatchIn(text)) {
                 out.add(LyricsTimingFixer.LyricLine(lineStartSec, text, words))
             }
         }
@@ -365,51 +371,22 @@ object LyricsConverter {
             val matches = KRC_WORD_REGEX.findAll(body).toList()
             if (matches.isEmpty()) {
                 val plain = LyricsTimingFixer.normalizeSpaces(body)
-                if (plain.isNotEmpty() && !KRC_CREDIT_REGEX.containsMatchIn(plain)) {
+                if (plain.isNotEmpty() && !CREDIT_LINE_REGEX.containsMatchIn(plain)) {
                     out.add(LyricsTimingFixer.LyricLine(lineStartMs / 1000.0, plain))
                 }
                 continue
             }
 
-            val words = mutableListOf<LyricsTimingFixer.Word>()
-            val lineText = StringBuilder()
-            var wordBuf = StringBuilder()
-            var wStart: Double? = null
-            var wEnd = 0.0
-
-            fun flush() {
-                val t = LyricsTimingFixer.normalizeSpaces(wordBuf.toString())
-                val s = wStart
-                if (t.isNotEmpty() && s != null) {
-                    if (lineText.isNotEmpty()) lineText.append(' ')
-                    lineText.append(t)
-                    words.add(LyricsTimingFixer.Word(t, s, maxOf(s + 0.02, wEnd)))
-                }
-                wordBuf = StringBuilder()
-                wStart = null
-                wEnd = 0.0
-            }
-
+            val assembler = WordAssembler()
             for (wm in matches) {
                 val st = (lineStartMs + (wm.groupValues[1].toDoubleOrNull() ?: 0.0)) / 1000.0
                 val sd = (wm.groupValues[2].toDoubleOrNull() ?: 250.0) / 1000.0
                 val rawText = normalizeRawPiece(wm.groupValues[3])
                 if (rawText.isEmpty()) continue
-                val startsWithSpace = rawText.first().isWhitespace()
-                val endsWithSpace = rawText.last().isWhitespace()
-                if (startsWithSpace) flush()
-                val piece = rawText.trim()
-                if (piece.isEmpty()) continue
-                if (wStart == null) wStart = st
-                wordBuf.append(piece)
-                val endVal = st + maxOf(0.0, sd)
-                wEnd = if (wEnd == 0.0) endVal else maxOf(wEnd, endVal)
-                if (endsWithSpace) flush()
+                assembler.add(rawText, st, st + maxOf(0.0, sd))
             }
-            flush()
-
-            val lineStr = LyricsTimingFixer.normalizeSpaces(lineText.toString())
-            if (lineStr.isNotEmpty() && !KRC_CREDIT_REGEX.containsMatchIn(lineStr)) {
+            val (lineStr, words) = assembler.finish()
+            if (lineStr.isNotEmpty() && !CREDIT_LINE_REGEX.containsMatchIn(lineStr)) {
                 out.add(LyricsTimingFixer.LyricLine(lineStartMs / 1000.0, lineStr, words))
             }
         }
@@ -435,35 +412,13 @@ object LyricsConverter {
                 }
             }
 
-            val words = mutableListOf<LyricsTimingFixer.Word>()
-            val lineText = StringBuilder()
-            var buf = StringBuilder()
-            var wStart: Double? = null
-            var wEnd = 0.0
-
-            fun flush() {
-                val t = LyricsTimingFixer.normalizeSpaces(buf.toString())
-                val s = wStart
-                if (t.isNotEmpty() && s != null) {
-                    if (lineText.isNotEmpty()) lineText.append(' ')
-                    lineText.append(t)
-                    words.add(LyricsTimingFixer.Word(t, s, maxOf(s + 0.02, wEnd)))
-                }
-                buf = StringBuilder()
-                wStart = null
-                wEnd = 0.0
-            }
-
-            // Preserve any leading text sung at lineStart before the first <mm:ss.xx> tag
+            val assembler = WordAssembler()
             val firstMatchStart = matches.first().range.first
             if (firstMatchStart > 0) {
                 val lead = normalizeRawPiece(body.substring(0, firstMatchStart))
                 val firstTagSec = matches.first().let { it.groupValues[1].toDouble() * 60.0 + it.groupValues[2].toDouble() }
                 if (lead.trim().isNotEmpty()) {
-                    wStart = lineStart
-                    buf.append(lead.trim())
-                    wEnd = maxOf(lineStart + 0.02, firstTagSec)
-                    if (lead.last().isWhitespace()) flush()
+                    assembler.add(lead, lineStart, maxOf(lineStart + 0.02, firstTagSec))
                 }
             }
 
@@ -475,19 +430,9 @@ object LyricsConverter {
                     nm.groupValues[1].toDouble() * 60.0 + nm.groupValues[2].toDouble()
                 }
                 val e = nextTag ?: nextLineStart ?: (s + 0.8)
-                val startsWithSpace = rawText.first().isWhitespace()
-                val endsWithSpace = rawText.last().isWhitespace()
-                if (startsWithSpace) flush()
-                val piece = rawText.trim()
-                if (piece.isEmpty()) continue
-                if (wStart == null) wStart = s
-                buf.append(piece)
-                wEnd = if (wEnd == 0.0) e else maxOf(wEnd, e)
-                if (endsWithSpace) flush()
+                assembler.add(rawText, s, e)
             }
-            flush()
-
-            val fullText = LyricsTimingFixer.normalizeSpaces(lineText.toString())
+            val (fullText, words) = assembler.finish()
             if (fullText.isNotEmpty()) {
                 out.add(LyricsTimingFixer.LyricLine(lineStart, fullText, words))
             }
