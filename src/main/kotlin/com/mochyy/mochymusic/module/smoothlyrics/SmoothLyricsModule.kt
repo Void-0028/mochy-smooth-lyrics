@@ -39,16 +39,17 @@ import kotlin.math.abs
 import kotlin.math.roundToLong
 
 /**
- * Smooth Lyrics v3.5.1
+ * Smooth Lyrics v3.5.2
  *
- * Fixes:
- * - Unspaced CJK/Thai syllable preservation in ALL 5 parsers (stops Japanese/Chinese/Thai
- *   lines from collapsing into 1 giant word and sweeping linearly across the whole line).
- * - Piecewise-linear CDF romanization timing remapper (stops fake linear char-length sync
- *   when Google dt=rm splits/joins words, and stops scrambled 1-to-1 zipping on CJK).
- * - Strict multi-word sync grading (1-word lines never inflate a song into tier 3 Word-Synced).
- * - Nested TTML <span> offset bug fix, expanded NetEase/KuGou credit filtering, and
- *   multi-timestamp standard LRC expansion when auto-romanizing.
+ * Fixes multi-artist / Indian-music "Not found" bug:
+ * - Order-independent multi-artist matcher ([scoreTrack] / [bestTrack] / [rankedTracks]) that
+ *   also strips "(From \"Movie\")" soundtrack tags — stops composer-first credits like
+ *   "Dhibu Ninan Thomas, Pradeep Kumar" from scoring 0.0 against Apple/lrc.red/LyricsPlus/Deezer/Genius
+ *   entries credited solely to the singer ("Pradeep Kumar"), while still rejecting wrong covers.
+ * - Multi-artist query fallback across Apple Music Direct, lrc.red (feeding Deezer ISRCs), Genius,
+ *   lyrics.ovh, BetterLyrics (short-circuiting on 401 API-key gate).
+ * - LrcLib /api/search fallback when exact /api/get misses multi-artist tracks.
+ * - Retains all v3.5.1 unspaced CJK/Thai syllable preservation & CDF romanization fixes.
  */
 class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, ModuleArt {
     override val adds: Set<ModuleFeature> = setOf(ModuleFeature.Lyrics)
@@ -59,7 +60,7 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
         id = "smooth-lyrics",
         name = "Smooth Lyrics (Multi-Source)",
         description = "Parallel auto-picker + 15 individual providers with raw script-consensus guard, keyless single-call romanization, fixed word end times, and instant switch caching.",
-        version = "3.5.1",
+        version = "3.5.2",
         author = "Community",
         sourceUrl = "https://github.com/Void-0028/mochy-smooth-lyrics",
     )
@@ -653,26 +654,130 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
         .trim()
         .ifEmpty { title.trim() }
 
-    /** Shared lrc.red search (cached 15m) so lrc.red and Deezer reuse verified ISRCs with 1 HTTP call. */
-    private fun primaryArtist(track: TrackQuery): String {
-        val raw = track.artists.firstOrNull().orEmpty().trim()
-        return raw.split(ARTIST_SPLIT_REGEX).firstOrNull()?.trim().orEmpty().ifEmpty { raw }
+    /** Splits Mochy's comma-joined artist field into distinct credited artists (max 4). */
+    private fun allArtists(track: TrackQuery): List<String> {
+        val out = LinkedHashSet<String>()
+        for (raw in track.artists) {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) continue
+            for (part in trimmed.split(ARTIST_SPLIT_REGEX)) {
+                val p = part.trim()
+                if (p.isNotEmpty()) out.add(p)
+            }
+        }
+        return out.toList().take(4)
     }
 
+    private fun primaryArtist(track: TrackQuery): String =
+        allArtists(track).firstOrNull() ?: track.artists.firstOrNull().orEmpty().trim()
+
+    /** Strips "(From \"Movie\")" / soundtrack tags before title matching. */
+    private fun cleanMatchTitle(title: String): String =
+        title.replace(FROM_SOUNDTRACK_REGEX, " ").replace(WHITESPACE_REGEX, " ").trim().ifEmpty { title.trim() }
+
+    /**
+     * Order-independent recording matcher layered on Mochy's [TrackMatcher]:
+     * - Strips "(From \"...\")" soundtrack tags so "Song (From \"Film\")" matches "Song" at 1.0.
+     * - Matches ANY credited artist (e.g. singer listed 2nd after composer on YouTube Music)
+     *   against the candidate's artist list while still rejecting wrong covers (<0.50 artist sim)
+     *   and version/duration mismatches.
+     */
+    private fun scoreTrack(query: TrackQuery, cand: CatalogTrack): Float {
+        if (!query.isrc.isNullOrBlank() && cand.isrc?.equals(query.isrc, ignoreCase = true) == true) {
+            return 1f
+        }
+        val baseScore = TrackMatcher.score(query, cand)
+        val qCleanTitle = TrackMatcher.core(cleanMatchTitle(query.title))
+        val cCleanTitle = TrackMatcher.core(cleanMatchTitle(cand.title))
+        val titleSim = TrackMatcher.titleSimilarity(qCleanTitle, cCleanTitle)
+        if (titleSim < 0.55f) return 0f
+
+        val qArtists = allArtists(query).map { TrackMatcher.core(it) }.filter { it.isNotEmpty() }
+        val cArtists = cand.artist.split(ARTIST_SPLIT_MULTI_REGEX).map { TrackMatcher.core(it) }.filter { it.isNotEmpty() }
+        val artistSim = if (qArtists.isEmpty() || cArtists.isEmpty()) {
+            0f
+        } else {
+            val bestPair = qArtists.maxOf { qa -> cArtists.maxOf { ca -> pairArtistSim(qa, ca) } }
+            val leadPair = cArtists.maxOf { ca -> pairArtistSim(qArtists.first(), ca) }
+            if (bestPair < 0.50f) return 0f
+            // Exact/strong secondary artist match (e.g. singer listed after composer) passes cleanly
+            maxOf(leadPair, bestPair * 0.90f)
+        }
+
+        val durScore = when {
+            query.durationMs == null || cand.durationMs == null || query.durationMs!! <= 0L || cand.durationMs!! <= 0L -> 0.65f
+            else -> {
+                val diffSec = abs(query.durationMs!! - cand.durationMs!!) / 1000.0
+                when {
+                    diffSec <= 2.5 -> 1f
+                    diffSec >= 25.0 -> 0f
+                    else -> {
+                        val s = diffSec - 2.5
+                        kotlin.math.exp(-(s * s) / (2.0 * 7.5 * 7.5)).toFloat()
+                    }
+                }
+            }
+        }
+        val qRaw = TrackMatcher.foldText(query.title)
+        val cRaw = TrackMatcher.foldText(cand.title)
+        val versionMismatch = VERSION_WORDS_REGEX.count { it.containsMatchIn(qRaw) != it.containsMatchIn(cRaw) }
+        val albumScore = if (!query.album.isNullOrBlank() && !cand.album.isNullOrBlank()) {
+            TrackMatcher.titleSimilarity(TrackMatcher.core(query.album!!), TrackMatcher.core(cand.album!!))
+        } else {
+            0.5f
+        }
+        val computed = (0.48f * titleSim + 0.30f * artistSim + 0.18f * durScore + 0.04f * albumScore - 0.24f * versionMismatch).coerceIn(0f, 1f)
+        return maxOf(baseScore, computed)
+    }
+
+    private fun pairArtistSim(a: String, b: String): Float {
+        if (a == b) return 1f
+        val wa = a.split(' ').filter { it.isNotEmpty() }.toSet()
+        val wb = b.split(' ').filter { it.isNotEmpty() }.toSet()
+        if (wa.isEmpty() || wb.isEmpty()) return 0f
+        val shared = (wa intersect wb).size.toFloat()
+        if (shared == 0f) return 0f
+        return (2f * shared) / (wa.size + wb.size)
+    }
+
+    private fun bestTrack(query: TrackQuery, candidates: List<CatalogTrack>, minScore: Float = 0.68f): CatalogTrack? =
+        candidates.map { it to scoreTrack(query, it) }
+            .filter { it.second >= minScore }
+            .maxByOrNull { it.second }
+            ?.first
+
+    private fun rankedTracks(query: TrackQuery, candidates: List<CatalogTrack>, minScore: Float = 0.65f): List<CatalogTrack> =
+        candidates.map { it to scoreTrack(query, it) }
+            .filter { it.second >= minScore }
+            .sortedByDescending { it.second }
+            .map { it.first }
+
+    /** Shared lrc.red search (cached 15m) so lrc.red and Deezer reuse verified ISRCs. */
     private fun searchLrcRedHits(track: TrackQuery): List<LrcRedHit> {
-        val artist = primaryArtist(track)
-        val key = "${track.title.lowercase()}|${artist.lowercase()}"
+        val artists = allArtists(track)
+        val key = "${track.title.lowercase()}|${artists.joinToString(",").lowercase()}"
         val now = System.currentTimeMillis()
         lrcRedSearchCache[key]?.let { cached ->
             if (now < cached.expiresAtMs) return cached.hits
             lrcRedSearchCache.remove(key)
         }
 
-        val primaryQuery = listOfNotNull(track.title, artist.takeIf { it.isNotBlank() }).joinToString(" ")
-        var hits = fetchLrcRedQuery(primaryQuery)
-        if (hits.isEmpty() && artist.isNotBlank()) {
-            hits = fetchLrcRedQuery(track.title)
+        val collected = LinkedHashMap<String, LrcRedHit>()
+        // Try each credited artist (handles composer-first Indian tracks where lrc.red indexes the singer)
+        for (artist in artists.take(3)) {
+            for (h in fetchLrcRedQuery("${track.title} $artist".trim())) {
+                collected.putIfAbsent(h.isrc, h)
+            }
+            if (collected.values.any { scoreTrack(track, CatalogTrack(it.isrc, it.title, it.artist, it.album, it.durationMs, it.isrc)) >= 0.78f }) {
+                break
+            }
         }
+        if (collected.isEmpty()) {
+            for (h in fetchLrcRedQuery(track.title)) {
+                collected.putIfAbsent(h.isrc, h)
+            }
+        }
+        val hits = collected.values.toList()
         if (lrcRedSearchCache.size > MAX_SEARCH_CACHE) {
             lrcRedSearchCache.entries.removeIf { now >= it.value.expiresAtMs }
             if (lrcRedSearchCache.size > MAX_SEARCH_CACHE) lrcRedSearchCache.clear()
@@ -702,13 +807,7 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
         if (hits.isEmpty()) return emptyList()
         val cands = hits.map { h -> CatalogTrack(h.isrc, h.title, h.artist, h.album, h.durationMs, h.isrc) }
         val hitByIsrc = hits.associateBy { it.isrc }
-        val best = TrackMatcher.best(track, cands)?.track
-        val ranked = cands.mapNotNull { c ->
-            val sc = TrackMatcher.score(track, c)
-            if (sc >= 0.65f) c.id to sc else null
-        }.sortedByDescending { it.second }.mapNotNull { hitByIsrc[it.first] }
-        if (ranked.isNotEmpty()) return ranked
-        return best?.let { listOfNotNull(hitByIsrc[it.id]) } ?: emptyList()
+        return rankedTracks(track, cands, minScore = 0.65f).mapNotNull { hitByIsrc[it.id] }
     }
 
     private fun fetchLrcRedTtml(primary: TrackQuery, fallback: TrackQuery?): String? {
@@ -807,61 +906,63 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
 
         val userSf = resolveAppleStorefront(headers)
         val storefronts = listOfNotNull(userSf, "us").distinct()
-        val artist = primaryArtist(track)
-        val term = enc20(listOfNotNull(track.title, artist.takeIf { it.isNotBlank() }).joinToString(" "))
+        val queryArtists = allArtists(track).take(3).ifEmpty { listOf("") }
 
         for (sf in storefronts) {
-            val searchUrl = "https://amp-api.music.apple.com/v1/catalog/$sf/search?term=$term&types=songs&limit=5&l=en-US"
-            val searchRes = httpGetWithCode(searchUrl, headers) ?: continue
-            if (searchRes.first == 401) {
-                log("Apple Music search HTTP 401 (sf=$sf)")
-                if (!retried && SmoothLyricsConfig.appleMusicDevTokenOverride.isBlank()) {
-                    return fetchAppleMusicDirect(track, retried = true)
-                }
-                return null
-            }
-            if (searchRes.first != 200 || searchRes.second == null) {
-                log("Apple Music search HTTP ${searchRes.first} (sf=$sf)")
-                continue
-            }
-
-            val candidates = runCatching {
-                val arr = json.parseToJsonElement(searchRes.second!!).jsonObject["results"]?.jsonObject
-                    ?.get("songs")?.jsonObject?.get("data")?.jsonArray ?: return@runCatching emptyList()
-                arr.mapNotNull { el ->
-                    val obj = el.jsonObject
-                    val id = obj["id"]?.jsonPrimitive?.content ?: return@mapNotNull null
-                    val attrs = obj["attributes"]?.jsonObject ?: return@mapNotNull null
-                    CatalogTrack(
-                        id = id,
-                        title = attrs["name"]?.jsonPrimitive?.content.orEmpty(),
-                        artist = attrs["artistName"]?.jsonPrimitive?.content.orEmpty(),
-                        album = attrs["albumName"]?.jsonPrimitive?.content,
-                        durationMs = attrs["durationInMillis"]?.jsonPrimitive?.content?.toLongOrNull(),
-                        isrc = attrs["isrc"]?.jsonPrimitive?.content,
-                    )
-                }
-            }.getOrDefault(emptyList())
-
-            val matched = TrackMatcher.best(track, candidates)?.track ?: continue
-            for (endpoint in listOf("syllable-lyrics", "lyrics")) {
-                val lyrUrl = "https://amp-api.music.apple.com/v1/catalog/$sf/songs/${matched.id}/$endpoint?l=en-US"
-                val lyrRes = httpGetWithCode(lyrUrl, headers) ?: continue
-                if (lyrRes.first == 401 && !retried && SmoothLyricsConfig.appleMusicDevTokenOverride.isBlank()) {
-                    return fetchAppleMusicDirect(track, retried = true)
-                }
-                if (lyrRes.first != 200 || lyrRes.second == null) {
-                    if (endpoint == "syllable-lyrics" && lyrRes.first != 404) {
-                        log("Apple Music $endpoint HTTP ${lyrRes.first} (sf=$sf, id=${matched.id})")
+            for (artist in queryArtists) {
+                val term = enc20(listOfNotNull(track.title, artist.takeIf { it.isNotBlank() }).joinToString(" "))
+                val searchUrl = "https://amp-api.music.apple.com/v1/catalog/$sf/search?term=$term&types=songs&limit=5&l=en-US"
+                val searchRes = httpGetWithCode(searchUrl, headers) ?: continue
+                if (searchRes.first == 401) {
+                    log("Apple Music search HTTP 401 (sf=$sf)")
+                    if (!retried && SmoothLyricsConfig.appleMusicDevTokenOverride.isBlank()) {
+                        return fetchAppleMusicDirect(track, retried = true)
                     }
+                    return null
+                }
+                if (searchRes.first != 200 || searchRes.second == null) {
+                    log("Apple Music search HTTP ${searchRes.first} (sf=$sf)")
                     continue
                 }
-                val ttml = runCatching {
-                    json.parseToJsonElement(lyrRes.second!!).jsonObject["data"]?.jsonArray
-                        ?.firstOrNull()?.jsonObject?.get("attributes")?.jsonObject
-                        ?.get("ttml")?.jsonPrimitive?.content?.takeIf { it.contains("<p", ignoreCase = true) }
-                }.getOrNull()
-                if (ttml != null) return ttml
+
+                val candidates = runCatching {
+                    val arr = json.parseToJsonElement(searchRes.second!!).jsonObject["results"]?.jsonObject
+                        ?.get("songs")?.jsonObject?.get("data")?.jsonArray ?: return@runCatching emptyList()
+                    arr.mapNotNull { el ->
+                        val obj = el.jsonObject
+                        val id = obj["id"]?.jsonPrimitive?.content ?: return@mapNotNull null
+                        val attrs = obj["attributes"]?.jsonObject ?: return@mapNotNull null
+                        CatalogTrack(
+                            id = id,
+                            title = attrs["name"]?.jsonPrimitive?.content.orEmpty(),
+                            artist = attrs["artistName"]?.jsonPrimitive?.content.orEmpty(),
+                            album = attrs["albumName"]?.jsonPrimitive?.content,
+                            durationMs = attrs["durationInMillis"]?.jsonPrimitive?.content?.toLongOrNull(),
+                            isrc = attrs["isrc"]?.jsonPrimitive?.content,
+                        )
+                    }
+                }.getOrDefault(emptyList())
+
+                val matched = bestTrack(track, candidates) ?: continue
+                for (endpoint in listOf("syllable-lyrics", "lyrics")) {
+                    val lyrUrl = "https://amp-api.music.apple.com/v1/catalog/$sf/songs/${matched.id}/$endpoint?l=en-US"
+                    val lyrRes = httpGetWithCode(lyrUrl, headers) ?: continue
+                    if (lyrRes.first == 401 && !retried && SmoothLyricsConfig.appleMusicDevTokenOverride.isBlank()) {
+                        return fetchAppleMusicDirect(track, retried = true)
+                    }
+                    if (lyrRes.first != 200 || lyrRes.second == null) {
+                        if (endpoint == "syllable-lyrics" && lyrRes.first != 404) {
+                            log("Apple Music $endpoint HTTP ${lyrRes.first} (sf=$sf, id=${matched.id})")
+                        }
+                        continue
+                    }
+                    val ttml = runCatching {
+                        json.parseToJsonElement(lyrRes.second!!).jsonObject["data"]?.jsonArray
+                            ?.firstOrNull()?.jsonObject?.get("attributes")?.jsonObject
+                            ?.get("ttml")?.jsonPrimitive?.content?.takeIf { it.contains("<p", ignoreCase = true) }
+                    }.getOrNull()
+                    if (ttml != null) return ttml
+                }
             }
         }
         return null
@@ -883,11 +984,11 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
         }.getOrNull()
     }
 
-    /** BetterLyrics TTML API — omits &al= and retries with primaryArtist on comma-joined artists. */
+    /** BetterLyrics TTML API — tries credited artists and stops immediately on HTTP 401 API-key wall. */
     private fun fetchBetterLyricsTtml(track: TrackQuery): String? {
-        val rawArtist = track.artists.firstOrNull().orEmpty().trim()
-        val leadArtist = primaryArtist(track)
-        val artists = listOfNotNull(leadArtist.takeIf { it.isNotEmpty() }, rawArtist.takeIf { it.isNotEmpty() }).distinct().ifEmpty { listOf("") }
+        val artists = (allArtists(track).take(3) + listOfNotNull(track.artists.firstOrNull()?.trim()?.takeIf { it.isNotEmpty() }))
+            .distinct()
+            .ifEmpty { listOf("") }
         val durationSec = track.durationMs?.div(1000L)?.toInt() ?: 0
         for (artist in artists) {
             val params = buildString {
@@ -895,7 +996,12 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
                 if (artist.isNotEmpty()) append("&a=").append(enc(artist))
                 if (durationSec > 0) append("&d=").append(durationSec)
             }
-            val body = httpGet("https://lyrics-api.boidu.dev/getLyrics?$params") ?: continue
+            val res = httpGetWithCode("https://lyrics-api.boidu.dev/getLyrics?$params") ?: continue
+            if (res.first == 401) {
+                log("BetterLyrics HTTP 401 (API key required for uncached tracks)")
+                return null
+            }
+            val body = res.second ?: continue
             val ttml = runCatching {
                 json.parseToJsonElement(body).jsonObject["ttml"]?.jsonPrimitive?.content?.takeIf { it.contains("<p") }
             }.getOrNull()
@@ -957,7 +1063,7 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
         if (shortlisted.isEmpty()) return null
 
         val cands = shortlisted.map { e -> CatalogTrack(e.file, e.title, e.artist, e.album) }
-        val matched = TrackMatcher.best(track, cands)?.track ?: return null
+        val matched = bestTrack(track, cands) ?: return null
         return httpGet("https://raw.githubusercontent.com/Steve-xmh/amll-ttml-db/main/raw-lyrics/${enc20(matched.id)}")
             ?.takeIf { it.contains("<p", ignoreCase = true) }
     }
@@ -1046,7 +1152,7 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
                 val durMs = obj["duration"]?.jsonPrimitive?.content?.toLongOrNull()?.times(1000L)
                 CatalogTrack(id, title, art, durationMs = durMs)
             }
-            TrackMatcher.best(cleanTrack, cands)?.track?.id
+            bestTrack(cleanTrack, cands)?.id
         }.getOrNull()
     }
 
@@ -1061,7 +1167,7 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
             if (title.isNotBlank()) {
                 val cand = CatalogTrack(id, title, art, durationMs = durMs)
                 if (track.durationMs != null && durMs != null && abs(track.durationMs!! - durMs) > 6_000L) return@runCatching null
-                if (TrackMatcher.score(track, cand) < 0.55f) return@runCatching null
+                if (scoreTrack(track, cand) < 0.55f) return@runCatching null
             }
             id
         }.getOrNull()
@@ -1128,7 +1234,7 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
                     album = meta["album"]?.jsonPrimitive?.content,
                     durationMs = parseClockDurationMs(meta["totalDuration"]?.jsonPrimitive?.content),
                 )
-                if (TrackMatcher.score(track, cand) < 0.55f) return@runCatching null
+                if (scoreTrack(track, cand) < 0.55f) return@runCatching null
                 true
             } else {
                 false
@@ -1157,7 +1263,7 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
             }
         }.getOrDefault(emptyList())
 
-        val matched = TrackMatcher.best(track, candidates)?.track ?: return null
+        val matched = bestTrack(track, candidates) ?: return null
         val resp = httpGet("https://music.163.com/api/song/lyric?id=${matched.id}&lv=1&yv=1&tv=1") ?: return null
         return runCatching {
             val root = json.parseToJsonElement(resp).jsonObject
@@ -1184,7 +1290,7 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
                     val singer = obj["singer"]?.jsonPrimitive?.content.orEmpty().replace("/", ", ")
                     CatalogTrack(mid, name, singer)
                 }
-                TrackMatcher.best(track, cands)?.track?.id
+                bestTrack(track, cands)?.id
             }.getOrNull()
         }
         if (sbMid != null) {
@@ -1217,7 +1323,7 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
                 val durMs = obj["interval"]?.jsonPrimitive?.content?.toLongOrNull()?.times(1000L)
                 CatalogTrack(mid, name, singers, album, durMs)
             }
-            TrackMatcher.best(track, cands)?.track?.id
+            bestTrack(track, cands)?.id
         }.getOrNull() ?: return null
         return fetchQqLyricByMid(matched, qqHeaders)
     }
@@ -1260,7 +1366,7 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
             }
         }.getOrDefault(emptyList())
 
-        val matched = TrackMatcher.best(track, candidateList)?.track ?: return null
+        val matched = bestTrack(track, candidateList) ?: return null
         val (id, key) = matched.id.split('|', limit = 2).takeIf { it.size == 2 } ?: return null
 
         val krcResp = httpGet("https://lyrics.kugou.com/download?ver=1&client=pc&id=$id&accesskey=$key&fmt=krc&charset=utf8")
@@ -1305,7 +1411,7 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
                 album = matchedTrack["album_name"]?.jsonPrimitive?.content,
                 durationMs = matchedTrack["track_length"]?.jsonPrimitive?.content?.toLongOrNull()?.times(1000L),
             )
-            if (cand.title.isBlank() || TrackMatcher.score(track, cand) < 0.68f) return@runCatching null
+            if (cand.title.isBlank() || scoreTrack(track, cand) < 0.68f) return@runCatching null
 
             val subList = calls["track.subtitles.get"]?.jsonObject?.get("message")?.jsonObject
                 ?.get("body")?.jsonObject?.get("subtitle_list")?.jsonArray
@@ -1401,27 +1507,61 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
             }.getOrNull()
             if (hit != null) return hit
         }
+        // Fall back to /api/search for multi-artist / composer-first credits
+        for (artist in allArtists(track).take(2).ifEmpty { listOf("") }) {
+            val sq = buildString {
+                append("track_name=").append(enc(track.title))
+                if (artist.isNotEmpty()) append("&artist_name=").append(enc(artist))
+            }
+            val sBody = httpGet("https://lrclib.net/api/search?$sq") ?: continue
+            val hit = runCatching {
+                val arr = json.parseToJsonElement(sBody).jsonArray
+                val cands = arr.mapNotNull { el ->
+                    val obj = el.jsonObject
+                    val synced = obj["syncedLyrics"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
+                    val plain = obj["plainLyrics"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
+                    val lyr = synced ?: plain ?: return@mapNotNull null
+                    val id = (obj["id"]?.jsonPrimitive?.content ?: lyr.hashCode().toString())
+                    val durMs = obj["duration"]?.jsonPrimitive?.content?.toDoubleOrNull()?.times(1000.0)?.roundToLong()
+                    CatalogTrack(
+                        id = "$id|${if (synced != null) "s" else "p"}|$lyr",
+                        title = obj["trackName"]?.jsonPrimitive?.content.orEmpty(),
+                        artist = obj["artistName"]?.jsonPrimitive?.content.orEmpty(),
+                        album = obj["albumName"]?.jsonPrimitive?.content,
+                        durationMs = durMs,
+                    )
+                }
+                val sorted = rankedTracks(track, cands, minScore = 0.68f)
+                val pick = sorted.firstOrNull { it.id.contains("|s|") } ?: sorted.firstOrNull()
+                pick?.id?.substringAfter("|")?.substringAfter("|")
+            }.getOrNull()
+            if (hit != null) return hit
+        }
         return null
     }
 
     private fun fetchGeniusPlain(track: TrackQuery): String? {
-        val artist = track.artists.firstOrNull().orEmpty()
-        val searchBody = httpGet("https://genius.com/api/search/song?q=${enc("${track.title} $artist".trim())}") ?: return null
-        val candidates = runCatching {
-            val sections = json.parseToJsonElement(searchBody).jsonObject["response"]?.jsonObject?.get("sections")?.jsonArray ?: return@runCatching emptyList()
-            sections.flatMap { sec ->
-                if (sec.jsonObject["type"]?.jsonPrimitive?.content != "song") emptyList()
-                else sec.jsonObject["hits"]?.jsonArray.orEmpty().mapNotNull { h ->
-                    val r = h.jsonObject["result"]?.jsonObject ?: return@mapNotNull null
-                    val url = r["url"]?.jsonPrimitive?.content ?: return@mapNotNull null
-                    val title = r["title"]?.jsonPrimitive?.content.orEmpty()
-                    val art = r["primary_artist"]?.jsonObject?.get("name")?.jsonPrimitive?.content.orEmpty()
-                    CatalogTrack(url, title, art)
+        val artists = allArtists(track).take(3).ifEmpty { listOf("") }
+        val collected = LinkedHashMap<String, CatalogTrack>()
+        for (artist in artists) {
+            val q = listOfNotNull(track.title, artist.takeIf { it.isNotBlank() }).joinToString(" ")
+            val searchBody = httpGet("https://genius.com/api/search/song?q=${enc(q)}") ?: continue
+            runCatching {
+                val sections = json.parseToJsonElement(searchBody).jsonObject["response"]?.jsonObject?.get("sections")?.jsonArray ?: return@runCatching
+                for (sec in sections) {
+                    if (sec.jsonObject["type"]?.jsonPrimitive?.content != "song") continue
+                    for (h in sec.jsonObject["hits"]?.jsonArray.orEmpty()) {
+                        val r = h.jsonObject["result"]?.jsonObject ?: continue
+                        val url = r["url"]?.jsonPrimitive?.content ?: continue
+                        val title = r["title"]?.jsonPrimitive?.content.orEmpty()
+                        val art = r["primary_artist"]?.jsonObject?.get("name")?.jsonPrimitive?.content.orEmpty()
+                        collected.putIfAbsent(url, CatalogTrack(url, title, art))
+                    }
                 }
             }
-        }.getOrDefault(emptyList())
-
-        val matched = TrackMatcher.best(track, candidates)?.track ?: return null
+            if (bestTrack(track, collected.values.toList()) != null) break
+        }
+        val matched = bestTrack(track, collected.values.toList()) ?: return null
         val html = httpGet(matched.id) ?: return null
         return extractGeniusLyrics(html)
     }
@@ -1500,22 +1640,24 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
         return out.toString()
     }
 
-    /** Plain fallback #2 via api.lyrics.ovh (uses primaryArtist for multi-artist tracks). */
+    /** Plain fallback #2 via api.lyrics.ovh (tries each credited artist). */
     private fun fetchLyricsOvhPlain(track: TrackQuery): String? {
-        val artist = primaryArtist(track)
-        if (artist.isEmpty()) return null
-        val url = "https://api.lyrics.ovh/v1/${enc20(artist)}/${enc20(track.title)}"
-        val body = httpGet(url) ?: return null
-        return runCatching {
-            json.parseToJsonElement(body).jsonObject["lyrics"]?.jsonPrimitive?.content
-                ?.replace("\r\n", "\n")
-                ?.replace('\u00A0', ' ')
-                ?.lines()
-                ?.map { it.trim() }
-                ?.filter { it.isNotEmpty() }
-                ?.joinToString("\n")
-                ?.takeIf { it.isNotBlank() }
-        }.getOrNull()
+        for (artist in allArtists(track).take(3)) {
+            val url = "https://api.lyrics.ovh/v1/${enc20(artist)}/${enc20(track.title)}"
+            val body = httpGet(url) ?: continue
+            val hit = runCatching {
+                json.parseToJsonElement(body).jsonObject["lyrics"]?.jsonPrimitive?.content
+                    ?.replace("\r\n", "\n")
+                    ?.replace('\u00A0', ' ')
+                    ?.lines()
+                    ?.map { it.trim() }
+                    ?.filter { it.isNotEmpty() }
+                    ?.joinToString("\n")
+                    ?.takeIf { it.isNotBlank() }
+            }.getOrNull()
+            if (hit != null) return hit
+        }
+        return null
     }
 
     private fun decodeHtmlEntities(s: String): String {
@@ -1663,6 +1805,13 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
         private val CJK_SCRIPTS = setOf("HAN", "KANA")
         private val WHITESPACE_REGEX = Regex("""\s+""")
         private val ARTIST_SPLIT_REGEX = Regex("""\s*(?:,|&|;|\bfeat\.?\b|\bft\.?\b|\bfeaturing\b)\s*""", RegexOption.IGNORE_CASE)
+        private val ARTIST_SPLIT_MULTI_REGEX = Regex("""\s*(?:,|&|;|/|\+|\bfeat\.?\b|\bft\.?\b|\bfeaturing\b|\bwith\b|\band\b)\s*""", RegexOption.IGNORE_CASE)
+        private val FROM_SOUNDTRACK_REGEX = Regex("""\s*[(\[]\s*from\s+[^)\]]*[)\]]|\s*-\s*from\s+.*$""", RegexOption.IGNORE_CASE)
+        private val VERSION_WORDS_REGEX = listOf(
+            "remix", "live", "acoustic", "instrumental", "karaoke", "sped up", "speed up", "slowed",
+            "nightcore", "demo", "cover", "unplugged", "orchestral", "piano", "acapella", "a cappella",
+            "mashup", "reverb", "8d", "lofi", "lo-fi", "stripped", "extended",
+        ).map { Regex("""\b${Regex.escape(it)}\b""") }
         private val MOCHY_LINE_REGEX = Regex("""^(\[\d{1,2}:\d{2}\.\d{2,3}\](?:\{[^}]+\})*)(.*)$""")
         private val PIPE_WORD_LINE_REGEX = Regex("""^<[^<>|]+:\d+(?:\.\d+)?:\d+(?:\.\d+)?(?:\|[^<>|]+:\d+(?:\.\d+)?:\d+(?:\.\d+)?)*>$""")
         private val NUMERIC_HEX_ENTITY_REGEX = Regex("""&#x([0-9a-fA-F]+);""")
