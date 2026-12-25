@@ -4,6 +4,7 @@ import com.mochyy.mochymusic.module.CatalogTrack
 import com.mochyy.mochymusic.module.FieldKind
 import com.mochyy.mochymusic.module.HttpRequest
 import com.mochyy.mochymusic.module.LyricsModule
+import com.mochyy.mochymusic.module.ModuleArt
 import com.mochyy.mochymusic.module.ModuleFeature
 import com.mochyy.mochymusic.module.ModuleField
 import com.mochyy.mochymusic.module.ModuleFields
@@ -46,14 +47,16 @@ import kotlin.math.abs
  * - Emits Mochy's exact pipe-delimited format (<word:start:end|...>) so Mochy never
  *   stretches the final word across pauses.
  */
-class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields {
+class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, ModuleArt {
     override val adds: Set<ModuleFeature> = setOf(ModuleFeature.Lyrics)
+
+    override val icon: String = "https://raw.githubusercontent.com/Void-0028/mochy-smooth-lyrics/main/icons/smooth-lyrics.png"
 
     override val info = ModuleInfo(
         id = "smooth-lyrics",
         name = "Smooth Lyrics (Multi-Source)",
         description = "11 individual providers with auto Apple dev token, ISRC matching, fixed word end times, and 100+ language hybrid romanization.",
-        version = "3.1.0",
+        version = "3.1.1",
         author = "Community",
         sourceUrl = "https://github.com/Void-0028/mochy-smooth-lyrics",
     )

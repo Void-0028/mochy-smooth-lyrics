@@ -1,8 +1,8 @@
 {
   "packId": "com.mochyy.pack.smooth.lyrics",
   "name": "Smooth Lyrics",
-  "version": "3.1.0",
-  "versionCode": 7,
+  "version": "3.1.1",
+  "versionCode": 8,
   "description": "11 individual lyrics providers (word, line & plain) with auto Apple dev token, Deezer ISRC matching, TrackMatcher scoring, fixed word end times, parallel Test runner, and 100+ language hybrid romanization.",
   "author": "Community",
   "sourceUrl": "https://github.com/Void-0028/mochy-smooth-lyrics",
