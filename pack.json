@@ -1,8 +1,8 @@
 {
   "packId": "com.mochyy.pack.smooth.lyrics",
   "name": "Smooth Lyrics",
-  "version": "3.5.4",
-  "versionCode": 16,
+  "version": "3.5.5",
+  "versionCode": 17,
   "description": "Parallel-first Smooth Auto picker + 15 individual providers with raw script-consensus dub protection, keyless single-call batched romanization (Google dt=rm), fixed word end times, and instant switch caching.",
   "author": "Community",
   "sourceUrl": "https://github.com/Void-0028/mochy-smooth-lyrics",

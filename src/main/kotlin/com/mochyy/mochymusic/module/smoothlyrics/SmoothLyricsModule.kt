@@ -39,19 +39,14 @@ import kotlin.math.abs
 import kotlin.math.roundToLong
 
 /**
- * Smooth Lyrics v3.5.4
+ * Smooth Lyrics v3.5.5
  *
- * Smooth Auto (Parallel) selection fixes:
- * - Raised AUTO_WORD_WAIT_MS (2.5s -> 6.0s), AUTO_HARD_TIMEOUT_MS (5.5s -> 8.0s), and
- *   PER_PROVIDER_TIMEOUT_MS (6.5s -> 8.5s) so word-synced Apple Music / lrc.red / BetterLyrics
- *   responses aren't cut off by a fast line-synced LrcLib hit on LTE (fast word-synced hits
- *   still return immediately at 0ms extra wait).
- * - Never locks a line-synced/plain Smooth Auto winner in cache for 30 minutes: caches
- *   tier < 3 winners for only 5s and automatically upgrades in 0ms from rawResultCache whenever
- *   a higher-tier word-synced provider finishes in the background.
- * - Strips {agent:...}/{bg}/[unison:...]/timestamps/<word:s:e> pipe lines before script detection,
- *   and prevents a verified word-synced hit from losing to a lower-tier line-synced hit on mixed
- *   native+English songs while keeping unverified wrong-language dub protection intact.
+ * Unison, Deezer ISRC & Apple Music edition fixes:
+ * - Unison: added ?song=&artist= fallback (Mochy's ModuleLyricsProvider doesn't pass TrackQuery.videoId,
+ *   so ?v= alone returned null 100% of the time!), validated via scoreTrack() against returned metadata.
+ * - Deezer: added free public Apple Music catalog ISRC fallback (no Media-User-Token required)
+ *   when lrc.red has 0 hits (unlocks tracks like Manasellam Mazhaiye with 53 synced lines).
+ * - Apple Music Direct: checks up to 2 matched edition IDs per storefront when edition #1 has no lyrics.
  */
 class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, ModuleArt {
     override val adds: Set<ModuleFeature> = setOf(ModuleFeature.Lyrics)
@@ -62,7 +57,7 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
         id = "smooth-lyrics",
         name = "Smooth Lyrics (Multi-Source)",
         description = "Parallel auto-picker + 15 individual providers with raw script-consensus guard, keyless single-call romanization, fixed word end times, and instant switch caching.",
-        version = "3.5.4",
+        version = "3.5.5",
         author = "Community",
         sourceUrl = "https://github.com/Void-0028/mochy-smooth-lyrics",
     )
@@ -1009,8 +1004,9 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
                     }
                 }.getOrDefault(emptyList())
 
-                val matched = bestTrack(track, candidates) ?: continue
-                fetchAppleSongTtml(sf, matched.id, headers, retried, track)?.let { return it }
+                for (matched in rankedTracks(track, candidates, minScore = 0.68f).take(2)) {
+                    fetchAppleSongTtml(sf, matched.id, headers, retried, track)?.let { return it }
+                }
             }
         }
         return null
@@ -1045,18 +1041,61 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
         return null
     }
 
+    /**
+     * Unison community lyrics.
+     * Mochy's ModuleLyricsProvider doesn't pass TrackQuery.videoId, and uploads can differ from
+     * the playing video ID (e.g. Topic audio vs MV), so we try ?v= first when present and then
+     * fall back to ?song=...&artist=... verified with scoreTrack().
+     */
     private fun fetchUnison(track: TrackQuery): Pair<String?, String>? {
-        val vid = track.videoId?.takeIf { it.isNotBlank() } ?: return null
-        val body = httpGet("https://unison.betterlyrics.org/lyrics?v=${enc(vid)}") ?: return null
+        val vid = track.videoId?.takeIf { it.isNotBlank() }
+        if (vid != null) {
+            parseUnisonResponse(httpGet("https://unison.betterlyrics.org/lyrics?v=${enc(vid)}"), track, vid, verifyMeta = false)
+                ?.let { return it }
+        }
+        val cleanTitle = cleanTrackTitle(track.title)
+        val titles = listOf(cleanTitle, track.title.trim()).filter { it.isNotEmpty() }.distinct()
+        val artists = allArtists(track).take(3)
+        for (t in titles) {
+            for (artist in artists) {
+                val url = "https://unison.betterlyrics.org/lyrics?song=${enc(t)}&artist=${enc(artist)}"
+                parseUnisonResponse(httpGet(url), track, vid, verifyMeta = true)?.let { return it }
+            }
+        }
+        return null
+    }
+
+    private fun parseUnisonResponse(
+        body: String?,
+        track: TrackQuery,
+        fallbackVid: String?,
+        verifyMeta: Boolean,
+    ): Pair<String?, String>? {
+        if (body.isNullOrBlank()) return null
         return runCatching {
             val root = json.parseToJsonElement(body).jsonObject
             if (root["success"]?.jsonPrimitive?.content != "true") return@runCatching null
             val data = root["data"]?.jsonObject ?: return@runCatching null
             val lyr = data["lyrics"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() } ?: return@runCatching null
+            if (verifyMeta) {
+                val metaTitle = data["song"]?.jsonPrimitive?.content.orEmpty()
+                val metaArtist = data["artist"]?.jsonPrimitive?.content.orEmpty()
+                if (metaTitle.isNotBlank() && metaArtist.isNotBlank()) {
+                    val cand = CatalogTrack(
+                        id = "unison",
+                        title = metaTitle,
+                        artist = metaArtist,
+                        album = data["album"]?.jsonPrimitive?.content,
+                        isrc = data["isrc"]?.jsonPrimitive?.content,
+                    )
+                    if (scoreTrack(track, cand) < 0.65f) return@runCatching null
+                }
+            }
+            val respVid = data["videoId"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() } ?: fallbackVid.orEmpty()
             val curator = data["curator"]?.jsonObject
             val submitterId = curator?.get("id")?.jsonPrimitive?.content.orEmpty()
             val submitterName = curator?.get("name")?.jsonPrimitive?.content.orEmpty()
-            val credit = if (submitterName.isNotBlank()) "[unison:$vid|$submitterId|$submitterName]" else null
+            val credit = if (submitterName.isNotBlank() && respVid.isNotBlank()) "[unison:$respVid|$submitterId|$submitterName]" else null
             credit to lyr
         }.getOrNull()
     }
@@ -1231,6 +1270,12 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
             if (isrc.equals(explicitIsrc, ignoreCase = true)) continue
             resolveDeezerIdByIsrc(isrc, cleanTrack)?.let { return it }
         }
+        // Fallback: resolve ISRC via Apple Music's free public catalog (no Media-User-Token needed)
+        val appleIsrcs = lookupPublicAppleIsrcs(cleanTrack)
+        for (isrc in appleIsrcs) {
+            if (isrc.equals(explicitIsrc, ignoreCase = true) || isrc in isrcs) continue
+            resolveDeezerIdByIsrc(isrc, cleanTrack)?.let { return it }
+        }
         val artist = primaryArtist(cleanTrack)
         val body = httpGet("https://api.deezer.com/search?limit=5&q=${enc("${cleanTrack.title} $artist".trim())}") ?: return null
         return runCatching {
@@ -1245,6 +1290,51 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
             }
             bestTrack(cleanTrack, cands)?.id
         }.getOrNull()
+    }
+
+    /** Resolves up to 2 verified ISRCs from Apple Music's public catalog using the auto-fetched JWT. */
+    private fun lookupPublicAppleIsrcs(track: TrackQuery): List<String> {
+        val devToken = getAppleDevToken() ?: return emptyList()
+        val headers = APPLE_WEB_HEADERS + mapOf(
+            "Authorization" to "Bearer $devToken",
+            "Accept-Language" to "en-US,en;q=0.9",
+        )
+        val sf = SmoothLyricsConfig.appleStorefront.takeIf { it.length == 2 } ?: "in"
+        val storefronts = listOf(sf, "us").distinct()
+        for (store in storefronts) {
+            for (artist in allArtists(track).take(2).ifEmpty { listOf("") }) {
+                val term = enc20(listOfNotNull(track.title, artist.takeIf { it.isNotBlank() }).joinToString(" "))
+                val res = httpGetWithCode(
+                    "https://amp-api.music.apple.com/v1/catalog/$store/search?term=$term&types=songs&limit=5&l=en-US",
+                    headers,
+                ) ?: continue
+                if (res.first != 200 || res.second == null) continue
+                val cands = runCatching {
+                    val arr = json.parseToJsonElement(res.second!!).jsonObject["results"]?.jsonObject
+                        ?.get("songs")?.jsonObject?.get("data")?.jsonArray ?: return@runCatching emptyList()
+                    arr.mapNotNull { el ->
+                        val obj = el.jsonObject
+                        val id = obj["id"]?.jsonPrimitive?.content ?: return@mapNotNull null
+                        val attrs = obj["attributes"]?.jsonObject ?: return@mapNotNull null
+                        val isrc = attrs["isrc"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                        CatalogTrack(
+                            id = id,
+                            title = attrs["name"]?.jsonPrimitive?.content.orEmpty(),
+                            artist = attrs["artistName"]?.jsonPrimitive?.content.orEmpty(),
+                            album = attrs["albumName"]?.jsonPrimitive?.content,
+                            durationMs = attrs["durationInMillis"]?.jsonPrimitive?.content?.toLongOrNull(),
+                            isrc = isrc,
+                        )
+                    }
+                }.getOrDefault(emptyList())
+                val matched = rankedTracks(track, cands, minScore = 0.68f)
+                    .mapNotNull { it.isrc }
+                    .distinct()
+                    .take(2)
+                if (matched.isNotEmpty()) return matched
+            }
+        }
+        return emptyList()
     }
 
     private fun resolveDeezerIdByIsrc(isrc: String, track: TrackQuery): String? {
