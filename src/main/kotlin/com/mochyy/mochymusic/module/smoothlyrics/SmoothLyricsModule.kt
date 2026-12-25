@@ -3,6 +3,7 @@ package com.mochyy.mochymusic.module.smoothlyrics
 import com.mochyy.mochymusic.module.CatalogTrack
 import com.mochyy.mochymusic.module.FieldKind
 import com.mochyy.mochymusic.module.HttpRequest
+import com.mochyy.mochymusic.module.LyricsModule
 import com.mochyy.mochymusic.module.ModuleField
 import com.mochyy.mochymusic.module.ModuleFields
 import com.mochyy.mochymusic.module.ModuleHost
@@ -35,12 +36,12 @@ import kotlin.math.abs
  *   word to nextLineStartTime (LyricsUtils.kt:630).
  * - Uses only live-verified endpoints + Mochy's persistent host.storage.
  */
-class SmoothLyricsModule : MultiLyricsModule, ModuleFields {
+class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields {
     override val info = ModuleInfo(
         id = "smooth-lyrics",
         name = "Smooth Lyrics (Multi-Source)",
         description = "9 individual word/syllable-synced providers with TrackMatcher scoring and fixed trailing word end times.",
-        version = "3.0.1",
+        version = "3.0.2",
         author = "Community",
         sourceUrl = "https://github.com/Void-0028/mochy-smooth-lyrics",
     )
@@ -165,22 +166,61 @@ class SmoothLyricsModule : MultiLyricsModule, ModuleFields {
         values["apple_music_dev_token"]?.let { SmoothLyricsConfig.appleMusicDevToken = it }
     }
 
+    /**
+     * Used by Mochy's "Test the module" runner (ModuleSide.kt:148 calls LyricsModule.lyrics).
+     * Tries the verified providers in priority order so testing always shows real results.
+     */
+    override suspend fun lyrics(track: TrackQuery): String? {
+        val order = listOf(
+            ID_APPLE_DIRECT,
+            ID_UNISON,
+            ID_LYRICSPLUS,
+            ID_BETTERLYRICS,
+            ID_NETEASE,
+            ID_KUGOU,
+            ID_MUSIXMATCH,
+            ID_SIMPMUSIC,
+            ID_LRCLIB,
+        )
+        var bestLine: String? = null
+        for (id in order) {
+            val res = runCatching { lyricsFrom(id, track) }.getOrNull()?.takeIf { it.isNotBlank() } ?: continue
+            log("lyrics($id) HIT (${res.length} chars)")
+            if (res.contains("|") && res.contains("<")) return res
+            if (bestLine == null) bestLine = res
+        }
+        return bestLine
+    }
+
     override suspend fun lyricsFrom(providerId: String, track: TrackQuery): String? {
-        val title = track.title.trim()
-        if (title.isEmpty()) return null
+        val rawTitle = track.title.trim()
+        if (rawTitle.isEmpty()) return null
+        val cleaned = cleanTrackTitle(rawTitle)
+        val cleanTrack = if (cleaned != rawTitle && cleaned.isNotEmpty()) {
+            TrackQuery(
+                title = cleaned,
+                artists = track.artists,
+                album = track.album,
+                durationMs = track.durationMs,
+                isrc = track.isrc,
+                videoId = track.videoId,
+            )
+        } else {
+            track
+        }
         val mode = LyricsTimingFixer.TimingMode.fromId(SmoothLyricsConfig.timingMode)
         val preserveAgents = SmoothLyricsConfig.preserveAgents
 
         return when (providerId) {
-            ID_APPLE_DIRECT -> fetchAppleMusicDirect(track)?.let { formatTtml(it, mode, preserveAgents) }
+            ID_APPLE_DIRECT -> fetchAppleMusicDirect(cleanTrack)?.let { formatTtml(it, mode, preserveAgents) }
             ID_UNISON -> fetchUnison(track)?.let { (credit, raw) ->
                 formatAny(raw, mode, preserveAgents, listOfNotNull(credit))
             }
-            ID_BETTERLYRICS -> fetchBetterLyricsTtml(track)?.let { formatTtml(it, mode, preserveAgents) }
-            ID_LYRICSPLUS -> fetchLyricsPlus(track)?.let { lines ->
+            ID_BETTERLYRICS -> fetchBetterLyricsTtml(cleanTrack)?.let { formatTtml(it, mode, preserveAgents) }
+            ID_LYRICSPLUS -> (fetchLyricsPlus(track) ?: fetchLyricsPlus(cleanTrack))?.let { lines ->
                 LyricsTimingFixer.toMochyFormat(lines, mode, preserveAgents).takeIf { it.isNotBlank() }
             }
-            ID_NETEASE -> fetchNetEase(track)?.let { (isYrc, payload) ->
+            ID_NETEASE -> fetchNetEase(cleanTrack)?.let { (isYrc, payload) ->
                 if (isYrc) {
                     val lines = LyricsConverter.parseNetEaseYrc(payload)
                     LyricsTimingFixer.toMochyFormat(lines, mode, preserveAgents).takeIf { it.isNotBlank() }
@@ -188,19 +228,26 @@ class SmoothLyricsModule : MultiLyricsModule, ModuleFields {
                     formatAny(payload, mode, preserveAgents)
                 }
             }
-            ID_KUGOU -> fetchKuGou(track)?.let { (lines, rawLrc) ->
+            ID_KUGOU -> fetchKuGou(cleanTrack)?.let { (lines, rawLrc) ->
                 when {
                     lines.isNotEmpty() -> LyricsTimingFixer.toMochyFormat(lines, mode, preserveAgents).takeIf { it.isNotBlank() }
                     !rawLrc.isNullOrBlank() -> formatAny(rawLrc, mode, preserveAgents)
                     else -> null
                 }
             }
-            ID_MUSIXMATCH -> fetchMusixmatch(track)?.let { formatAny(it, mode, preserveAgents) }
+            ID_MUSIXMATCH -> fetchMusixmatch(cleanTrack)?.let { formatAny(it, mode, preserveAgents) }
             ID_SIMPMUSIC -> fetchSimpMusic(track)?.let { formatAny(it, mode, preserveAgents) }
-            ID_LRCLIB -> fetchLrcLib(track)?.let { formatAny(it, mode, preserveAgents) }
+            ID_LRCLIB -> (fetchLrcLib(track) ?: fetchLrcLib(cleanTrack))?.let { formatAny(it, mode, preserveAgents) }
             else -> null
         }
     }
+
+    /** Strips soundtrack/release suffixes like `(From "Guru")`, `[Official Video]`, `- Single`. */
+    private fun cleanTrackTitle(title: String): String = title
+        .replace(Regex("""\s*[(\[]\s*(?:from|feat\.?|ft\.?|featuring|original motion picture|soundtrack|official|lyric|audio|video)[^)\]]*[)\]]""", RegexOption.IGNORE_CASE), "")
+        .replace(Regex("""\s*-\s*(?:from\s+".*"|single|remaster(?:ed)?(?:\s+\d{4})?)\s*$""", RegexOption.IGNORE_CASE), "")
+        .trim()
+        .ifEmpty { title.trim() }
 
     private fun formatTtml(
         ttml: String,
@@ -331,7 +378,7 @@ class SmoothLyricsModule : MultiLyricsModule, ModuleFields {
                     album = meta["album"]?.jsonPrimitive?.content,
                     durationMs = parseClockDurationMs(meta["totalDuration"]?.jsonPrimitive?.content),
                 )
-                if (TrackMatcher.score(track, cand) < 0.62f) {
+                if (TrackMatcher.score(track, cand) < 0.50f) {
                     log("LyricsPlus rejected mismatch: '$metaTitle' by '$metaArtist'")
                     return@runCatching null
                 }
