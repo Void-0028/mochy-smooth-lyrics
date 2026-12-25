@@ -1,54 +1,44 @@
 package com.mochyy.mochymusic.module.smoothlyrics
 
-import java.io.File
-import java.util.Properties
+import com.mochyy.mochymusic.module.ModuleStorage
+import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Persistent key-value configuration store for Smooth Lyrics.
- * Saved to a properties file so tokens survive Mochy restarts.
+ * Persistent configuration backed by Mochy's sandbox-safe [ModuleStorage].
+ * Falls back to in-memory storage when executed outside a Mochy host (tests).
  */
 object SmoothLyricsConfig {
-    private val configFile: File by lazy {
-        val base = System.getProperty("mochy.module.data.dir")
-            ?: System.getProperty("java.io.tmpdir")
-            ?: "."
-        File(base, "smooth-lyrics.properties").apply {
-            parentFile?.mkdirs()
+    @Volatile
+    private var storage: ModuleStorage? = null
+    private val memory = ConcurrentHashMap<String, String>()
+
+    fun attach(moduleStorage: ModuleStorage) {
+        storage = moduleStorage
+        // Flush any values received before attach
+        for ((k, v) in memory) {
+            runCatching { moduleStorage.set(k, v) }
         }
     }
 
-    private val props = Properties()
-
-    init {
-        load()
+    fun get(key: String, default: String = ""): String {
+        val fromStorage = runCatching { storage?.get(key) }.getOrNull()
+        if (!fromStorage.isNullOrBlank()) return fromStorage.trim()
+        return memory[key]?.trim().takeUnless { it.isNullOrEmpty() } ?: default
     }
 
-    @Synchronized
-    fun load() {
-        runCatching {
-            if (configFile.exists()) {
-                configFile.inputStream().use { props.load(it) }
-            }
-        }
-    }
-
-    @Synchronized
-    fun save() {
-        runCatching {
-            configFile.parentFile?.mkdirs()
-            configFile.outputStream().use { props.store(it, "Smooth Lyrics Configuration") }
-        }
-    }
-
-    @Synchronized
-    fun get(key: String, default: String = ""): String =
-        props.getProperty(key, default).orEmpty().trim()
-
-    @Synchronized
     fun set(key: String, value: String) {
-        props.setProperty(key, value.trim())
-        save()
+        val clean = value.trim()
+        memory[key] = clean
+        runCatching { storage?.set(key, clean.ifEmpty { null }) }
     }
+
+    var timingMode: String
+        get() = get("timing_mode", "balanced").lowercase()
+        set(value) = set("timing_mode", value)
+
+    var preserveAgents: Boolean
+        get() = get("preserve_agents", "true").equals("true", ignoreCase = true)
+        set(value) = set("preserve_agents", value.toString())
 
     var appleMusicMediaUserToken: String
         get() = get("apple_music_media_user_token")
@@ -57,10 +47,6 @@ object SmoothLyricsConfig {
     var appleMusicDevToken: String
         get() = get("apple_music_dev_token")
         set(value) = set("apple_music_dev_token", value)
-
-    var spotifySpDc: String
-        get() = get("spotify_sp_dc")
-        set(value) = set("spotify_sp_dc", value)
 
     var musixmatchUserToken: String
         get() = get("musixmatch_user_token")
