@@ -1,0 +1,9 @@
+amp-api.music.apple.com
+api-lyrics.simpmusic.org
+apic-desktop.musixmatch.com
+lrclib.net
+lyrics-api.boidu.dev
+lyrics.kugou.com
+lyricsplus.binimum.org
+music.163.com
+unison.betterlyrics.org

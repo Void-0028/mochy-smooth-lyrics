@@ -54,12 +54,14 @@ jobs:
           echo 'include(":modules:smooth-lyrics-pack")' >> mochy/settings.gradle.kts
           cd mochy
           ./gradlew :modules:smooth-lyrics-pack:compileMochyPackDebug --no-daemon --no-configuration-cache
+          echo "=== Verifying assets/mochy-domains.txt inside APK ==="
+          unzip -p modules/smooth-lyrics-pack/build/outputs/apk/debug/smooth-lyrics-pack-debug.apk assets/mochy-domains.txt
 
       - name: Publish to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v3.0.0-${{ github.run_number }}
-          name: Smooth Lyrics v3.0.0-${{ github.run_number }}
+          tag_name: v3.0.1-${{ github.run_number }}
+          name: Smooth Lyrics v3.0.1-${{ github.run_number }}
           files: |
             mochy/modules/smooth-lyrics-pack/build/outputs/mochy-smooth-lyrics.mochypck
             crisp-lyrics-look.zip

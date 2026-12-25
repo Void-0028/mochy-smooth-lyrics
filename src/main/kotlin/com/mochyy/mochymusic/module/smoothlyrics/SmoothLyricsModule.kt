@@ -40,7 +40,7 @@ class SmoothLyricsModule : MultiLyricsModule, ModuleFields {
         id = "smooth-lyrics",
         name = "Smooth Lyrics (Multi-Source)",
         description = "9 individual word/syllable-synced providers with TrackMatcher scoring and fixed trailing word end times.",
-        version = "3.0.0",
+        version = "3.0.1",
         author = "Community",
         sourceUrl = "https://github.com/Void-0028/mochy-smooth-lyrics",
     )
