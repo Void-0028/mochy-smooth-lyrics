@@ -1,6 +1,7 @@
 amp-api.music.apple.com
 api-lyrics.simpmusic.org
 api.deezer.com
+api.lyrics.ovh
 apic-desktop.musixmatch.com
 auth.deezer.com
 c.y.qq.com
@@ -13,6 +14,7 @@ lyricsplus.binimum.org
 music.163.com
 music.apple.com
 pipe.deezer.com
+raw.githubusercontent.com
 translate.googleapis.com
 u.y.qq.com
 unison.betterlyrics.org

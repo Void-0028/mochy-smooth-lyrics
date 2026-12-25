@@ -1,9 +1,9 @@
 {
   "packId": "com.mochyy.pack.smooth.lyrics",
   "name": "Smooth Lyrics",
-  "version": "3.2.0",
-  "versionCode": 9,
-  "description": "13 individual lyrics providers (including standalone lrc.red & Deezer word-sync) with fast caching, auto Apple dev token, TrackMatcher scoring, fixed word end times, and 100+ language hybrid romanization.",
+  "version": "3.3.0",
+  "versionCode": 10,
+  "description": "Parallel-first Smooth Auto picker + 15 individual lyrics providers (including Apple Music Direct, lrc.red, Deezer word-sync, AMLL TTML DB, Genius fixed, lyrics.ovh) with instant caching, fixed word end times, and 100+ language romanization.",
   "author": "Community",
   "sourceUrl": "https://github.com/Void-0028/mochy-smooth-lyrics",
   "moduleApiVersion": 4,
@@ -11,8 +11,8 @@
     {
       "id": "smooth-lyrics",
       "name": "Smooth Lyrics",
-      "displayName": "Smooth Lyrics (13 Providers)",
-      "description": "13 individual providers (lrc.red, Deezer word-sync, BetterLyrics, LyricsPlus, Unison, NetEase, KuGou, QQ, Apple Direct, Musixmatch, SimpMusic, LrcLib, Genius) with fast caching and fixed word end times.",
+      "displayName": "Smooth Lyrics (Parallel + 15)",
+      "description": "Parallel auto-picker + 15 individual providers (Apple Music, lrc.red, Deezer, AMLL, BetterLyrics, LyricsPlus, Unison, NetEase, KuGou, QQ, LrcLib, Genius, lyrics.ovh) with instant switch caching and fixed word end times.",
       "entryClass": "com.mochyy.mochymusic.module.smoothlyrics.SmoothLyricsModule",
       "capabilities": ["lyrics"],
       "defaultPriority": 95,
@@ -59,7 +59,7 @@
           "kind": "Text",
           "defaultValue": "",
           "hint": "Paste media-user-token cookie",
-          "description": "Enables Apple Music Direct (Fixed). Developer Token is fetched & saved automatically."
+          "description": "Enables Apple Music Direct (Fixed). Auto-detects storefront (IN/US) and Developer Token."
         },
         {
           "id": "apple_music_dev_token",

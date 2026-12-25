@@ -55,6 +55,10 @@ object SmoothLyricsConfig {
         get() = get("cached_apple_dev_token")
         set(value) = set("cached_apple_dev_token", value)
 
+    var appleStorefront: String
+        get() = get("apple_storefront")
+        set(value) = set("apple_storefront", value.lowercase())
+
     var musixmatchUserToken: String
         get() = get("musixmatch_user_token")
         set(value) = set("musixmatch_user_token", value)
