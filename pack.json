@@ -1,9 +1,9 @@
 {
   "packId": "com.mochyy.pack.smooth.lyrics",
   "name": "Smooth Lyrics",
-  "version": "3.1.1",
-  "versionCode": 8,
-  "description": "11 individual lyrics providers (word, line & plain) with auto Apple dev token, Deezer ISRC matching, TrackMatcher scoring, fixed word end times, parallel Test runner, and 100+ language hybrid romanization.",
+  "version": "3.2.0",
+  "versionCode": 9,
+  "description": "13 individual lyrics providers (including standalone lrc.red & Deezer word-sync) with fast caching, auto Apple dev token, TrackMatcher scoring, fixed word end times, and 100+ language hybrid romanization.",
   "author": "Community",
   "sourceUrl": "https://github.com/Void-0028/mochy-smooth-lyrics",
   "moduleApiVersion": 4,
@@ -11,8 +11,8 @@
     {
       "id": "smooth-lyrics",
       "name": "Smooth Lyrics",
-      "displayName": "Smooth Lyrics (11 Providers)",
-      "description": "11 individual providers with auto Apple dev token, ISRC resolution, fixed word end times, and hybrid romanization.",
+      "displayName": "Smooth Lyrics (13 Providers)",
+      "description": "13 individual providers (lrc.red, Deezer word-sync, BetterLyrics, LyricsPlus, Unison, NetEase, KuGou, QQ, Apple Direct, Musixmatch, SimpMusic, LrcLib, Genius) with fast caching and fixed word end times.",
       "entryClass": "com.mochyy.mochymusic.module.smoothlyrics.SmoothLyricsModule",
       "capabilities": ["lyrics"],
       "defaultPriority": 95,
