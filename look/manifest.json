@@ -1,0 +1,12 @@
+{
+  "id": "crisp-lyrics-look",
+  "name": "Crisp Lyrics (Smooth Wave)",
+  "version": "1.0.0",
+  "description": "Fixes Mochy's stretched/torn held-note letters on both Mini and Main lyrics by switching native lyrics motion to smooth continuous wave (LEGACY). Keeps 100% of Mochy's default Flagship UI, controls, tap-to-seek, scrolling, sharing, and interlude dots.",
+  "author": "Community",
+  "category": "looks",
+  "icon": "icon.png",
+  "look": {
+    "lyricsMotionStyle": "LEGACY"
+  }
+}
