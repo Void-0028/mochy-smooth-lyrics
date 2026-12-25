@@ -1,9 +1,9 @@
 {
   "packId": "com.mochyy.pack.smooth.lyrics",
   "name": "Smooth Lyrics",
-  "version": "3.0.2",
-  "versionCode": 6,
-  "description": "MultiLyricsModule exposing 9 individual lyrics providers natively in Mochy (Apple Music Direct, Unison, BetterLyrics TTML, LyricsPlus/lrc.red, NetEase YRC, KuGou KRC, Musixmatch, SimpMusic, LrcLib) with TrackMatcher scoring and fixed trailing word end times.",
+  "version": "3.1.0",
+  "versionCode": 7,
+  "description": "11 individual lyrics providers (word, line & plain) with auto Apple dev token, Deezer ISRC matching, TrackMatcher scoring, fixed word end times, parallel Test runner, and 100+ language hybrid romanization.",
   "author": "Community",
   "sourceUrl": "https://github.com/Void-0028/mochy-smooth-lyrics",
   "moduleApiVersion": 4,
@@ -11,8 +11,8 @@
     {
       "id": "smooth-lyrics",
       "name": "Smooth Lyrics",
-      "displayName": "Smooth Lyrics (9 Providers)",
-      "description": "Registers 9 individual word/syllable-synced providers in Mochy's native Lyrics Provider list with TrackMatcher scoring and fixed word end times.",
+      "displayName": "Smooth Lyrics (11 Providers)",
+      "description": "11 individual providers with auto Apple dev token, ISRC resolution, fixed word end times, and hybrid romanization.",
       "entryClass": "com.mochyy.mochymusic.module.smoothlyrics.SmoothLyricsModule",
       "capabilities": ["lyrics"],
       "defaultPriority": 95,
@@ -25,13 +25,25 @@
           "id": "timing_mode",
           "label": "Trailing Word Timing",
           "kind": "Select",
-          "defaultValue": "balanced",
-          "description": "Applied to every word/syllable-synced provider in this pack.",
+          "defaultValue": "exact",
+          "description": "Exact stretches only when the singer stretches and stops cleanly at silence.",
           "options": [
-            { "id": "balanced", "label": "Balanced", "description": "Natural ballad feel, fixes 2-4s stretched gaps." },
-            { "id": "snappy", "label": "Snappy", "description": "Crisp short endings; reduces Style 1 held-note swell." },
-            { "id": "natural", "label": "Natural", "description": "Keeps longer sustained notes; caps extreme stretches." },
-            { "id": "exact", "label": "Exact (Unclamped)", "description": "Keeps exact source end times without Mochy's line-end stretch." }
+            { "id": "exact", "label": "Exact (Unclamped)", "description": "Recommended: follows real singing, fixes line-end stretch bug." },
+            { "id": "natural", "label": "Natural", "description": "Keeps longer sustained notes; caps extreme 3-5s stretches." },
+            { "id": "balanced", "label": "Balanced", "description": "Natural ballad feel; caps trailing words at 0.6-1.15s." },
+            { "id": "snappy", "label": "Snappy", "description": "Crisp short endings; minimizes Style 1 held-note swell." }
+          ]
+        },
+        {
+          "id": "romanize_mode",
+          "label": "Auto-Romanize Non-Latin Lyrics",
+          "kind": "Select",
+          "defaultValue": "off",
+          "description": "Converts non-English scripts into English letters while keeping word/line sync.",
+          "options": [
+            { "id": "off", "label": "Off", "description": "Keep original script." },
+            { "id": "auto", "label": "Auto (Online + Offline)", "description": "100+ languages via Google dt=rm with instant offline fallback." },
+            { "id": "offline", "label": "Offline Only", "description": "Instant Unicode tables (no network request)." }
           ]
         },
         {
@@ -46,16 +58,16 @@
           "label": "Apple Music Media-User-Token",
           "kind": "Text",
           "defaultValue": "",
-          "hint": "Optional media-user-token cookie",
-          "description": "Enables Apple Music Direct (Fixed)."
+          "hint": "Paste media-user-token cookie",
+          "description": "Enables Apple Music Direct (Fixed). Developer Token is fetched & saved automatically."
         },
         {
           "id": "apple_music_dev_token",
-          "label": "Apple Music Developer Token",
+          "label": "Apple Music Developer Token (Optional Override)",
           "kind": "Text",
           "defaultValue": "",
-          "hint": "Optional Apple Music JWT",
-          "description": "Used together with Media-User-Token for Apple Music Direct (Fixed)."
+          "hint": "Leave blank to auto-fetch",
+          "description": "Only fill this if auto-fetch ever fails."
         }
       ]
     }

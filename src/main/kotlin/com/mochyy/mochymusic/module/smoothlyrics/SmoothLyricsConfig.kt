@@ -5,7 +5,7 @@ import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Persistent configuration backed by Mochy's sandbox-safe [ModuleStorage].
- * Falls back to in-memory storage when executed outside a Mochy host (tests).
+ * Every setting and auto-fetched token survives Mochy restarts.
  */
 object SmoothLyricsConfig {
     @Volatile
@@ -14,7 +14,6 @@ object SmoothLyricsConfig {
 
     fun attach(moduleStorage: ModuleStorage) {
         storage = moduleStorage
-        // Flush any values received before attach
         for ((k, v) in memory) {
             runCatching { moduleStorage.set(k, v) }
         }
@@ -33,8 +32,12 @@ object SmoothLyricsConfig {
     }
 
     var timingMode: String
-        get() = get("timing_mode", "balanced").lowercase()
+        get() = get("timing_mode", "exact").lowercase()
         set(value) = set("timing_mode", value)
+
+    var romanizeMode: String
+        get() = get("romanize_mode", "off").lowercase()
+        set(value) = set("romanize_mode", value)
 
     var preserveAgents: Boolean
         get() = get("preserve_agents", "true").equals("true", ignoreCase = true)
@@ -44,9 +47,13 @@ object SmoothLyricsConfig {
         get() = get("apple_music_media_user_token")
         set(value) = set("apple_music_media_user_token", value)
 
-    var appleMusicDevToken: String
+    var appleMusicDevTokenOverride: String
         get() = get("apple_music_dev_token")
         set(value) = set("apple_music_dev_token", value)
+
+    var cachedAppleDevToken: String
+        get() = get("cached_apple_dev_token")
+        set(value) = set("cached_apple_dev_token", value)
 
     var musixmatchUserToken: String
         get() = get("musixmatch_user_token")
