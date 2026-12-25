@@ -114,14 +114,25 @@ object HybridRomanizer {
         else -> "auto"
     }
 
+    data class RomanizeResult(
+        val lines: List<LyricsTimingFixer.LyricLine>,
+        val usedOfflineFallback: Boolean,
+    )
+
     fun romanizeLines(
         lines: List<LyricsTimingFixer.LyricLine>,
         mode: Mode,
         httpGet: (String) -> String?,
-    ): List<LyricsTimingFixer.LyricLine> {
-        if (mode == Mode.OFF || lines.isEmpty()) return lines
+    ): List<LyricsTimingFixer.LyricLine> = romanizeLinesWithStatus(lines, mode, httpGet).lines
+
+    fun romanizeLinesWithStatus(
+        lines: List<LyricsTimingFixer.LyricLine>,
+        mode: Mode,
+        httpGet: (String) -> String?,
+    ): RomanizeResult {
+        if (mode == Mode.OFF || lines.isEmpty()) return RomanizeResult(lines, usedOfflineFallback = false)
         val indicesToConvert = lines.indices.filter { needsRomanization(lines[it].text) }
-        if (indicesToConvert.isEmpty()) return lines
+        if (indicesToConvert.isEmpty()) return RomanizeResult(lines, usedOfflineFallback = false)
 
         val onlineMap = HashMap<Int, String>(indicesToConvert.size)
         if (mode == Mode.AUTO) {
@@ -140,13 +151,17 @@ object HybridRomanizer {
             }
         }
 
-        return lines.mapIndexed { idx, line ->
+        var usedFallback = false
+        val out = lines.mapIndexed { idx, line ->
             if (!needsRomanization(line.text)) return@mapIndexed line
-            val romanized = (onlineMap[idx] ?: offlineTransliterate(line.text)).trim()
+            val online = onlineMap[idx]
+            if (mode == Mode.AUTO && online == null) usedFallback = true
+            val romanized = (online ?: offlineTransliterate(line.text)).trim()
             if (romanized.isEmpty() || romanized == line.text) return@mapIndexed line
             val newWords = remapWords(line.words, romanized)
             line.copy(text = romanized, words = newWords)
         }
+        return RomanizeResult(out, usedOfflineFallback = usedFallback)
     }
 
     private fun buildChunks(texts: List<String>, maxEncodedBytes: Int): List<List<String>> {
@@ -230,13 +245,13 @@ object HybridRomanizer {
             }
         }
         val start = origWords.first().startSec
-        val end = maxOf(start + 0.2, origWords.last().endSec)
+        val end = maxOf(start + 0.06, origWords.last().endSec)
         val totalChars = tokens.sumOf { it.length.coerceAtLeast(1) }.toDouble()
         var cursor = start
         return tokens.mapIndexed { i, tok ->
             val share = tok.length.coerceAtLeast(1) / totalChars
             val wEnd = if (i == tokens.lastIndex) end else (cursor + (end - start) * share)
-            LyricsTimingFixer.Word(tok, cursor, maxOf(cursor + 0.06, wEnd)).also {
+            LyricsTimingFixer.Word(tok, cursor, maxOf(cursor + 0.015, wEnd)).also {
                 cursor = wEnd
             }
         }

@@ -12,8 +12,8 @@ extensions.configure<ApplicationExtension> {
         applicationId = "com.mochyy.mochymusic.pack.smoothlyrics"
         minSdk = 26
         targetSdk = 37
-        versionCode = 11
-        versionName = "3.4.0"
+        versionCode = 12
+        versionName = "3.5.0"
     }
 
     signingConfigs {
