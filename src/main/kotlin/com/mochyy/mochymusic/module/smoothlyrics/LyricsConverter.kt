@@ -37,6 +37,8 @@ object LyricsConverter {
     private val YRC_WORD_REGEX = Regex("""\((\d+),(\d+),\d+\)(.*?)(?=\(\d+,\d+,\d+\)|$)""")
     private val KRC_LINE_REGEX = Regex("""^\[(\d+),(\d+)\](.*)$""")
     private val KRC_WORD_REGEX = Regex("""<(\d+),(\d+),\d+>(.*?)(?=<\d+,\d+,\d+>|$)""")
+    private val QRC_CONTENT_REGEX = Regex("""LyricContent="([^"]*)"""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+    private val QRC_WORD_REGEX = Regex("""([\s\S]*?)\((\d+),(\d+)\)""")
     private val CREDIT_LINE_REGEX = Regex(
         """^(?:(?:Written|Lyrics|Composed|Arranged|Produced|Mixed|Mastered|Recorded|Vocal|Vocals|Music|Words|Original|Translated)\s+by\s*[:：]|(?:作?词|作?曲|编曲|制作人?|附加制作|混音师?|母带|录音(?:师)?|监制|统筹|发行|出品|企划|人声|和声|[\u4E00-\u9FFF]{0,6}(?:吉他|管风琴|提琴|工程师|助理)|贝斯|鼓|长笛|单簧管|打击乐|钢琴|键盘|OP|SP)\s*[:：])""",
         RegexOption.IGNORE_CASE,
@@ -383,6 +385,44 @@ object LyricsConverter {
                 val sd = (wm.groupValues[2].toDoubleOrNull() ?: 250.0) / 1000.0
                 val rawText = normalizeRawPiece(wm.groupValues[3])
                 if (rawText.isEmpty()) continue
+                assembler.add(rawText, st, st + maxOf(0.0, sd))
+            }
+            val (lineStr, words) = assembler.finish()
+            if (lineStr.isNotEmpty() && !CREDIT_LINE_REGEX.containsMatchIn(lineStr)) {
+                out.add(LyricsTimingFixer.LyricLine(lineStartMs / 1000.0, lineStr, words))
+            }
+        }
+        return out
+    }
+
+    /**
+     * Parses QQ Music QRC XML (`<Lyric_1 LyricContent="..."/>`) into word-synced lines.
+     * Format puts text BEFORE `(startMs,durationMs)`, opposite of NetEase YRC.
+     */
+    fun parseQqQrc(xml: String): List<LyricsTimingFixer.LyricLine> {
+        val rawContent = QRC_CONTENT_REGEX.find(xml)?.groupValues?.get(1) ?: xml
+        val content = decodeEntities(rawContent)
+        val out = mutableListOf<LyricsTimingFixer.LyricLine>()
+        for (rawLine in content.lines()) {
+            val trimmed = rawLine.trim()
+            val lm = KRC_LINE_REGEX.matchEntire(trimmed) ?: continue
+            val lineStartMs = lm.groupValues[1].toDoubleOrNull() ?: continue
+            val body = lm.groupValues[3]
+            val matches = QRC_WORD_REGEX.findAll(body).toList()
+            if (matches.isEmpty()) {
+                val plain = LyricsTimingFixer.normalizeSpaces(body)
+                if (plain.isNotEmpty() && !CREDIT_LINE_REGEX.containsMatchIn(plain)) {
+                    out.add(LyricsTimingFixer.LyricLine(lineStartMs / 1000.0, plain))
+                }
+                continue
+            }
+
+            val assembler = WordAssembler()
+            for (wm in matches) {
+                val rawText = normalizeRawPiece(wm.groupValues[1])
+                if (rawText.isEmpty()) continue
+                val st = (wm.groupValues[2].toDoubleOrNull() ?: lineStartMs) / 1000.0
+                val sd = (wm.groupValues[3].toDoubleOrNull() ?: 250.0) / 1000.0
                 assembler.add(rawText, st, st + maxOf(0.0, sd))
             }
             val (lineStr, words) = assembler.finish()
