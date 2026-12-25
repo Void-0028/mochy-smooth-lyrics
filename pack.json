@@ -1,9 +1,9 @@
 {
   "packId": "com.mochyy.pack.smooth.lyrics",
   "name": "Smooth Lyrics",
-  "version": "2.0.0",
-  "versionCode": 3,
-  "description": "Fixes trailing word stretching in both Mini and Main lyrics by emitting Mochy's exact pipe-delimited word timing format (<word:start:end|...>) with verified sources (LyricsPlus, BetterLyrics TTML, Unison, lrc.red, NetEase YRC, KuGou KRC, Musixmatch, Apple Music Direct, LrcLib, SimpMusic). Zero UI changes.",
+  "version": "3.0.0",
+  "versionCode": 4,
+  "description": "MultiLyricsModule exposing 9 individual lyrics providers natively in Mochy (Apple Music Direct, Unison, BetterLyrics TTML, LyricsPlus/lrc.red, NetEase YRC, KuGou KRC, Musixmatch, SimpMusic, LrcLib) with TrackMatcher scoring and fixed trailing word end times.",
   "author": "Community",
   "sourceUrl": "https://github.com/Void-0028/mochy-smooth-lyrics",
   "moduleApiVersion": 4,
@@ -11,8 +11,8 @@
     {
       "id": "smooth-lyrics",
       "name": "Smooth Lyrics",
-      "displayName": "Smooth Lyrics (Fixed Timing)",
-      "description": "Verified multi-source word/syllable-synced lyrics emitted in Mochy's exact per-word end-time format with configurable held-note clamping. Zero UI changes.",
+      "displayName": "Smooth Lyrics (9 Providers)",
+      "description": "Registers 9 individual word/syllable-synced providers in Mochy's native Lyrics Provider list with TrackMatcher scoring and fixed word end times.",
       "entryClass": "com.mochyy.mochymusic.module.smoothlyrics.SmoothLyricsModule",
       "capabilities": ["lyrics"],
       "defaultPriority": 95,
@@ -26,12 +26,12 @@
           "label": "Trailing Word Timing",
           "kind": "Select",
           "defaultValue": "balanced",
-          "description": "How tightly stretched trailing words before pauses are clamped.",
+          "description": "Applied to every word/syllable-synced provider in this pack.",
           "options": [
             { "id": "balanced", "label": "Balanced", "description": "Natural ballad feel, fixes 2-4s stretched gaps." },
-            { "id": "snappy", "label": "Snappy", "description": "Crisp short endings; prevents Style 1 held-note swell." },
+            { "id": "snappy", "label": "Snappy", "description": "Crisp short endings; reduces Style 1 held-note swell." },
             { "id": "natural", "label": "Natural", "description": "Keeps longer sustained notes; caps extreme stretches." },
-            { "id": "exact", "label": "Exact (Unclamped)", "description": "Preserves exact source end times without Mochy's line-end stretch." }
+            { "id": "exact", "label": "Exact (Unclamped)", "description": "Keeps exact source end times without Mochy's line-end stretch." }
           ]
         },
         {
@@ -47,7 +47,7 @@
           "kind": "Text",
           "defaultValue": "",
           "hint": "Optional media-user-token cookie",
-          "description": "Enables direct Apple Music syllable-synced TTML lyrics."
+          "description": "Enables Apple Music Direct (Fixed)."
         },
         {
           "id": "apple_music_dev_token",
@@ -55,7 +55,7 @@
           "kind": "Text",
           "defaultValue": "",
           "hint": "Optional Apple Music JWT",
-          "description": "Used together with Media-User-Token for direct Apple Music lyrics."
+          "description": "Used together with Media-User-Token for Apple Music Direct (Fixed)."
         }
       ]
     }

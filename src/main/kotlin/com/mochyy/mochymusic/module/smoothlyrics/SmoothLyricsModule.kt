@@ -1,14 +1,17 @@
 package com.mochyy.mochymusic.module.smoothlyrics
 
+import com.mochyy.mochymusic.module.CatalogTrack
 import com.mochyy.mochymusic.module.FieldKind
 import com.mochyy.mochymusic.module.HttpRequest
-import com.mochyy.mochymusic.module.LyricsModule
 import com.mochyy.mochymusic.module.ModuleField
 import com.mochyy.mochymusic.module.ModuleFields
 import com.mochyy.mochymusic.module.ModuleHost
 import com.mochyy.mochymusic.module.ModuleInfo
+import com.mochyy.mochymusic.module.MultiLyricsModule
 import com.mochyy.mochymusic.module.StreamOption
+import com.mochyy.mochymusic.module.TrackMatcher
 import com.mochyy.mochymusic.module.TrackQuery
+import com.mochyy.mochymusic.module.catalog.LyricsProviderDescriptor
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -17,29 +20,95 @@ import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URLEncoder
 import java.util.Base64
+import kotlin.math.abs
 
 /**
- * Smooth Lyrics v2.0.0 — verified multi-source word/syllable-synced lyrics
- * module for Mochy.
+ * Smooth Lyrics v3.0.0 — MultiLyricsModule exposing 9 individual lyrics
+ * providers directly in Mochy's native Lyrics Provider list.
  *
- * Key fixes over v1:
- * 1. Emits Mochy's EXACT pipe-delimited word timing format (<word:start:end|...>)
- *    so LyricsUtils.parseLyrics() preserves real word end times instead of
- *    stretching the last word to nextLineStartTime (LyricsUtils.kt:630).
- * 2. Properly parses TTML XML (which Mochy's built-in LyricsUtils does NOT parse).
- * 3. Uses only live-verified API endpoints (removed dead prjktla/vercel/atomix,
- *    fixed Unison to /lyrics?v=, NetEase to /api/cloudsearch/pc + YRC, added
- *    live-verified lyricsplus.binimum.org + lyrics-api.boidu.dev).
- * 4. Persists all settings inside Mochy's ModuleStorage (host.storage).
+ * - Parallel fetching, dynamic "Best lyrics win", "Your order decides",
+ *   enable/disable per source, and manual swapping ALL work natively again.
+ * - Uses Mochy's own TrackMatcher (title/artist/album/duration/version scoring)
+ *   to reject wrong songs, covers, remixes, and live versions.
+ * - Emits Mochy's exact pipe-delimited format (<word:start:end|...>) so
+ *   LyricsUtils preserves real word end times instead of stretching the last
+ *   word to nextLineStartTime (LyricsUtils.kt:630).
+ * - Uses only live-verified endpoints + Mochy's persistent host.storage.
  */
-class SmoothLyricsModule : LyricsModule, ModuleFields {
+class SmoothLyricsModule : MultiLyricsModule, ModuleFields {
     override val info = ModuleInfo(
         id = "smooth-lyrics",
-        name = "Smooth Lyrics (Fixed Timing)",
-        description = "Verified multi-source word/syllable-synced lyrics in Mochy's exact <word:start:end|...> format.",
-        version = "2.0.0",
+        name = "Smooth Lyrics (Multi-Source)",
+        description = "9 individual word/syllable-synced providers with TrackMatcher scoring and fixed trailing word end times.",
+        version = "3.0.0",
         author = "Community",
         sourceUrl = "https://github.com/Void-0028/mochy-smooth-lyrics",
+    )
+
+    override val lyricsProviders: List<LyricsProviderDescriptor> = listOf(
+        LyricsProviderDescriptor(
+            id = ID_APPLE_DIRECT,
+            displayName = "Apple Music Direct (Fixed)",
+            defaultOrder = 10,
+            projectName = "Apple Music",
+            websiteUrl = "https://music.apple.com",
+        ),
+        LyricsProviderDescriptor(
+            id = ID_UNISON,
+            displayName = "Unison (Fixed)",
+            defaultOrder = 20,
+            projectName = "Unison by BetterLyrics",
+            websiteUrl = "https://unison.betterlyrics.org",
+        ),
+        LyricsProviderDescriptor(
+            id = ID_BETTERLYRICS,
+            displayName = "BetterLyrics TTML (Fixed)",
+            defaultOrder = 30,
+            projectName = "BetterLyrics",
+            websiteUrl = "https://better-lyrics.boidu.dev",
+        ),
+        LyricsProviderDescriptor(
+            id = ID_LYRICSPLUS,
+            displayName = "LyricsPlus / lrc.red (Fixed)",
+            defaultOrder = 40,
+            projectName = "LyricsPlus",
+            websiteUrl = "https://github.com/ibratabian17/LyricsPlus",
+        ),
+        LyricsProviderDescriptor(
+            id = ID_NETEASE,
+            displayName = "NetEase YRC (Fixed)",
+            defaultOrder = 50,
+            projectName = "NetEase Cloud Music",
+            websiteUrl = "https://music.163.com",
+        ),
+        LyricsProviderDescriptor(
+            id = ID_KUGOU,
+            displayName = "KuGou KRC (Fixed)",
+            defaultOrder = 60,
+            projectName = "KuGou",
+            websiteUrl = "https://www.kugou.com",
+        ),
+        LyricsProviderDescriptor(
+            id = ID_MUSIXMATCH,
+            displayName = "Musixmatch (Fixed)",
+            defaultOrder = 70,
+            projectName = "Musixmatch",
+            websiteUrl = "https://www.musixmatch.com",
+        ),
+        LyricsProviderDescriptor(
+            id = ID_SIMPMUSIC,
+            displayName = "SimpMusic (Fixed)",
+            defaultOrder = 80,
+            projectName = "SimpMusic",
+            websiteUrl = "https://github.com/maxrave-dev/SimpMusic",
+        ),
+        LyricsProviderDescriptor(
+            id = ID_LRCLIB,
+            displayName = "LrcLib (Fixed)",
+            defaultOrder = 90,
+            projectName = "LRCLIB",
+            websiteUrl = "https://lrclib.net",
+        ),
     )
 
     override val fields: List<ModuleField> = listOf(
@@ -48,7 +117,7 @@ class SmoothLyricsModule : LyricsModule, ModuleFields {
             label = "Trailing Word Timing",
             kind = FieldKind.Select,
             default = "balanced",
-            description = "How tightly stretched trailing words before pauses are clamped.",
+            description = "Applied to every word/syllable-synced source in this pack.",
             options = listOf(
                 StreamOption("balanced", "Balanced", "Natural ballad feel, fixes 2-4s stretched gaps."),
                 StreamOption("snappy", "Snappy", "Crisp short endings; reduces Style 1 held-note swell."),
@@ -68,14 +137,14 @@ class SmoothLyricsModule : LyricsModule, ModuleFields {
             label = "Apple Music Media-User-Token",
             kind = FieldKind.Text,
             hint = "Optional media-user-token cookie",
-            description = "Enables direct Apple Music syllable-synced TTML lyrics.",
+            description = "Enables Apple Music Direct (Fixed).",
         ),
         ModuleField(
             id = "apple_music_dev_token",
             label = "Apple Music Developer Token",
             kind = FieldKind.Text,
             hint = "Optional Apple Music JWT",
-            description = "Used together with Media-User-Token for direct Apple Music lyrics.",
+            description = "Used together with Media-User-Token for Apple Music Direct (Fixed).",
         ),
     )
 
@@ -96,134 +165,109 @@ class SmoothLyricsModule : LyricsModule, ModuleFields {
         values["apple_music_dev_token"]?.let { SmoothLyricsConfig.appleMusicDevToken = it }
     }
 
-    override suspend fun lyrics(track: TrackQuery): String? {
+    override suspend fun lyricsFrom(providerId: String, track: TrackQuery): String? {
         val title = track.title.trim()
-        val artist = track.artists.firstOrNull()?.trim().orEmpty()
-        val album = track.album?.trim()
-        val durationSec = track.durationMs?.div(1000L)?.toInt() ?: 0
         if (title.isEmpty()) return null
-
         val mode = LyricsTimingFixer.TimingMode.fromId(SmoothLyricsConfig.timingMode)
         val preserveAgents = SmoothLyricsConfig.preserveAgents
-        log("Searching '$title' by '$artist' (${durationSec}s) mode=${mode.name}")
 
-        var bestLine: String? = null
-        var bestPlain: String? = null
-
-        fun handleLines(sourceName: String, lines: List<LyricsTimingFixer.LyricLine>, headers: List<String> = emptyList()): String? {
-            if (lines.isEmpty()) return null
-            val hasWords = lines.any { it.words.isNotEmpty() }
-            if (hasWords) {
-                val out = LyricsTimingFixer.toMochyFormat(lines, mode, preserveAgents, headers)
-                log("HIT word/syllable-synced from $sourceName (${lines.size} lines)")
-                return out
+        return when (providerId) {
+            ID_APPLE_DIRECT -> fetchAppleMusicDirect(track)?.let { formatTtml(it, mode, preserveAgents) }
+            ID_UNISON -> fetchUnison(track)?.let { (credit, raw) ->
+                formatAny(raw, mode, preserveAgents, listOfNotNull(credit))
             }
-            if (bestLine == null) {
-                bestLine = LyricsTimingFixer.toMochyFormat(lines, mode, preserveAgents, headers)
-                log("Stashed line-synced fallback from $sourceName (${lines.size} lines)")
+            ID_BETTERLYRICS -> fetchBetterLyricsTtml(track)?.let { formatTtml(it, mode, preserveAgents) }
+            ID_LYRICSPLUS -> fetchLyricsPlus(track)?.let { lines ->
+                LyricsTimingFixer.toMochyFormat(lines, mode, preserveAgents).takeIf { it.isNotBlank() }
             }
-            return null
-        }
-
-        fun handleRawLrc(sourceName: String, raw: String): String? {
-            val trimmed = raw.trim()
-            if (trimmed.isEmpty()) return null
-            if (trimmed.contains("<p", ignoreCase = true) && trimmed.contains("begin=", ignoreCase = true)) {
-                return handleLines(sourceName, LyricsConverter.parseTtml(trimmed))
-            }
-            if (Regex("""<\d{1,2}:\d{2}\.\d{2,3}>""").containsMatchIn(trimmed)) {
-                return handleLines(sourceName, LyricsConverter.parseEnhancedLrc(trimmed))
-            }
-            if (Regex("""^\[\d{1,2}:\d{2}\.\d{2,3}\]""", RegexOption.MULTILINE).containsMatchIn(trimmed)) {
-                if (bestLine == null) {
-                    bestLine = trimmed
-                    log("Stashed line-synced fallback from $sourceName")
+            ID_NETEASE -> fetchNetEase(track)?.let { (isYrc, payload) ->
+                if (isYrc) {
+                    val lines = LyricsConverter.parseNetEaseYrc(payload)
+                    LyricsTimingFixer.toMochyFormat(lines, mode, preserveAgents).takeIf { it.isNotBlank() }
+                } else {
+                    formatAny(payload, mode, preserveAgents)
                 }
-            } else if (bestPlain == null) {
-                bestPlain = trimmed
-                log("Stashed plain fallback from $sourceName")
             }
-            return null
-        }
-
-        // 1. Apple Music Direct (only when user provided tokens)
-        fetchAppleMusicDirect(title, artist, album)?.let { ttml ->
-            handleLines("Apple Music Direct", LyricsConverter.parseTtml(ttml))?.let { return it }
-        }
-
-        // 2. Unison by BetterLyrics (verified /lyrics?v=<videoId>)
-        fetchUnison(track.videoId)?.let { (creditHeader, ttml) ->
-            val headers = listOfNotNull(creditHeader)
-            handleLines("Unison", LyricsConverter.parseTtml(ttml), headers)?.let { return it }
-        }
-
-        // 3. BetterLyrics TTML (verified lyrics-api.boidu.dev/getLyrics)
-        fetchBetterLyricsTtml(title, artist, album, durationSec)?.let { ttml ->
-            handleLines("BetterLyrics TTML", LyricsConverter.parseTtml(ttml))?.let { return it }
-        }
-
-        // 4. LyricsPlus / YouLyPlus (verified lyricsplus.binimum.org/v2/lyrics/get)
-        fetchLyricsPlus(title, artist, album, durationSec)?.let { (sourceUrl, lines) ->
-            val label = if (sourceUrl?.contains("lrc.red") == true) "YouLyPlus/lrc.red" else "LyricsPlus"
-            handleLines(label, lines)?.let { return it }
-        }
-
-        // 5. NetEase Cloud (verified /api/cloudsearch/pc + YRC word-sync)
-        fetchNetEase(title, artist)?.let { (isYrc, payload) ->
-            if (isYrc) {
-                handleLines("NetEase YRC", LyricsConverter.parseNetEaseYrc(payload))?.let { return it }
-            } else {
-                handleRawLrc("NetEase LRC", payload)?.let { return it }
+            ID_KUGOU -> fetchKuGou(track)?.let { (lines, rawLrc) ->
+                when {
+                    lines.isNotEmpty() -> LyricsTimingFixer.toMochyFormat(lines, mode, preserveAgents).takeIf { it.isNotBlank() }
+                    !rawLrc.isNullOrBlank() -> formatAny(rawLrc, mode, preserveAgents)
+                    else -> null
+                }
             }
+            ID_MUSIXMATCH -> fetchMusixmatch(track)?.let { formatAny(it, mode, preserveAgents) }
+            ID_SIMPMUSIC -> fetchSimpMusic(track)?.let { formatAny(it, mode, preserveAgents) }
+            ID_LRCLIB -> fetchLrcLib(track)?.let { formatAny(it, mode, preserveAgents) }
+            else -> null
         }
-
-        // 6. KuGou (verified search + KRC syllable XOR/zlib or LRC)
-        fetchKuGou(title, artist, durationSec)?.let { (isKrc, lines, rawLrc) ->
-            if (isKrc && lines.isNotEmpty()) {
-                handleLines("KuGou KRC", lines)?.let { return it }
-            } else if (!rawLrc.isNullOrBlank()) {
-                handleRawLrc("KuGou LRC", rawLrc)?.let { return it }
-            }
-        }
-
-        // 7. Musixmatch Direct (auto-cached anonymous token)
-        fetchMusixmatch(title, artist, durationSec)?.let { raw ->
-            handleRawLrc("Musixmatch", raw)?.let { return it }
-        }
-
-        // 8. SimpMusic (line-synced by YouTube videoId)
-        fetchSimpMusic(track.videoId)?.let { raw ->
-            handleRawLrc("SimpMusic", raw)?.let { return it }
-        }
-
-        // 9. LrcLib (line-synced / plain fallback)
-        fetchLrcLib(title, artist, album, durationSec)?.let { raw ->
-            handleRawLrc("LrcLib", raw)?.let { return it }
-        }
-
-        return bestLine ?: bestPlain
     }
 
-    private fun fetchAppleMusicDirect(title: String, artist: String, album: String?): String? {
+    private fun formatTtml(
+        ttml: String,
+        mode: LyricsTimingFixer.TimingMode,
+        preserveAgents: Boolean,
+        headers: List<String> = emptyList(),
+    ): String? {
+        val lines = LyricsConverter.parseTtml(ttml)
+        if (lines.isEmpty()) return null
+        return LyricsTimingFixer.toMochyFormat(lines, mode, preserveAgents, headers).takeIf { it.isNotBlank() }
+    }
+
+    private fun formatAny(
+        raw: String,
+        mode: LyricsTimingFixer.TimingMode,
+        preserveAgents: Boolean,
+        headers: List<String> = emptyList(),
+    ): String? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+        if (trimmed.contains("<p", ignoreCase = true) && trimmed.contains("begin=", ignoreCase = true)) {
+            return formatTtml(trimmed, mode, preserveAgents, headers)
+        }
+        if (Regex("""<\d{1,2}:\d{2}\.\d{2,3}>""").containsMatchIn(trimmed)) {
+            val lines = LyricsConverter.parseEnhancedLrc(trimmed)
+            if (lines.isNotEmpty()) {
+                return LyricsTimingFixer.toMochyFormat(lines, mode, preserveAgents, headers).takeIf { it.isNotBlank() }
+            }
+        }
+        if (headers.isEmpty()) return trimmed
+        return (headers + trimmed).joinToString("\n")
+    }
+
+    private fun fetchAppleMusicDirect(track: TrackQuery): String? {
         val devToken = SmoothLyricsConfig.appleMusicDevToken
         val mediaUserToken = SmoothLyricsConfig.appleMusicMediaUserToken
         if (devToken.isBlank() || mediaUserToken.isBlank()) return null
 
-        val term = enc(listOfNotNull(title, artist.takeIf { it.isNotBlank() }, album).joinToString(" "))
+        val artist = track.artists.firstOrNull().orEmpty()
+        val term = enc(listOfNotNull(track.title, artist.takeIf { it.isNotBlank() }).joinToString(" "))
         val headers = mapOf(
             "Authorization" to "Bearer $devToken",
             "Media-User-Token" to mediaUserToken,
             "Origin" to "https://music.apple.com",
         )
-        val search = httpGet("https://amp-api.music.apple.com/v1/catalog/us/search?term=$term&types=songs&limit=1", headers)
+        val search = httpGet("https://amp-api.music.apple.com/v1/catalog/us/search?term=$term&types=songs&limit=5", headers)
             ?: return null
-        val songId = runCatching {
-            json.parseToJsonElement(search).jsonObject["results"]?.jsonObject
-                ?.get("songs")?.jsonObject?.get("data")?.jsonArray
-                ?.firstOrNull()?.jsonObject?.get("id")?.jsonPrimitive?.content
-        }.getOrNull() ?: return null
+        val candidates = runCatching {
+            val arr = json.parseToJsonElement(search).jsonObject["results"]?.jsonObject
+                ?.get("songs")?.jsonObject?.get("data")?.jsonArray ?: return@runCatching emptyList()
+            arr.mapNotNull { el ->
+                val obj = el.jsonObject
+                val id = obj["id"]?.jsonPrimitive?.content ?: return@mapNotNull null
+                val attrs = obj["attributes"]?.jsonObject ?: return@mapNotNull null
+                CatalogTrack(
+                    id = id,
+                    title = attrs["name"]?.jsonPrimitive?.content.orEmpty(),
+                    artist = attrs["artistName"]?.jsonPrimitive?.content.orEmpty(),
+                    album = attrs["albumName"]?.jsonPrimitive?.content,
+                    durationMs = attrs["durationInMillis"]?.jsonPrimitive?.content?.toLongOrNull(),
+                    isrc = attrs["isrc"]?.jsonPrimitive?.content,
+                )
+            }
+        }.getOrDefault(emptyList())
 
-        val resp = httpGet("https://amp-api.music.apple.com/v1/catalog/us/songs/$songId/syllable-lyrics", headers)
+        val matched = TrackMatcher.best(track, candidates)?.track ?: return null
+        val resp = httpGet("https://amp-api.music.apple.com/v1/catalog/us/songs/${matched.id}/syllable-lyrics", headers)
             ?: return null
         return runCatching {
             json.parseToJsonElement(resp).jsonObject["data"]?.jsonArray
@@ -232,8 +276,8 @@ class SmoothLyricsModule : LyricsModule, ModuleFields {
         }.getOrNull()
     }
 
-    private fun fetchUnison(videoId: String?): Pair<String?, String>? {
-        val vid = videoId?.takeIf { it.isNotBlank() } ?: return null
+    private fun fetchUnison(track: TrackQuery): Pair<String?, String>? {
+        val vid = track.videoId?.takeIf { it.isNotBlank() } ?: return null
         val body = httpGet("https://unison.betterlyrics.org/lyrics?v=${enc(vid)}") ?: return null
         return runCatching {
             val root = json.parseToJsonElement(body).jsonObject
@@ -248,11 +292,13 @@ class SmoothLyricsModule : LyricsModule, ModuleFields {
         }.getOrNull()
     }
 
-    private fun fetchBetterLyricsTtml(title: String, artist: String, album: String?, durationSec: Int): String? {
+    private fun fetchBetterLyricsTtml(track: TrackQuery): String? {
+        val artist = track.artists.firstOrNull().orEmpty()
+        val durationSec = track.durationMs?.div(1000L)?.toInt() ?: 0
         val params = buildString {
-            append("s=").append(enc(title))
+            append("s=").append(enc(track.title))
             if (artist.isNotEmpty()) append("&a=").append(enc(artist))
-            if (!album.isNullOrBlank()) append("&al=").append(enc(album))
+            if (!track.album.isNullOrBlank()) append("&al=").append(enc(track.album!!))
             if (durationSec > 0) append("&d=").append(durationSec)
         }
         val body = httpGet("https://lyrics-api.boidu.dev/getLyrics?$params") ?: return null
@@ -261,34 +307,61 @@ class SmoothLyricsModule : LyricsModule, ModuleFields {
         }.getOrNull()
     }
 
-    private fun fetchLyricsPlus(
-        title: String,
-        artist: String,
-        album: String?,
-        durationSec: Int,
-    ): Pair<String?, List<LyricsTimingFixer.LyricLine>>? {
+    private fun fetchLyricsPlus(track: TrackQuery): List<LyricsTimingFixer.LyricLine>? {
+        val artist = track.artists.firstOrNull().orEmpty()
+        val durationSec = track.durationMs?.div(1000L)?.toInt() ?: 0
         val params = buildString {
-            append("title=").append(enc(title))
+            append("title=").append(enc(track.title))
             if (artist.isNotEmpty()) append("&artist=").append(enc(artist))
-            if (!album.isNullOrBlank()) append("&album=").append(enc(album))
+            if (!track.album.isNullOrBlank()) append("&album=").append(enc(track.album!!))
             if (durationSec > 0) append("&duration=").append(durationSec)
         }
         val body = httpGet("https://lyricsplus.binimum.org/v2/lyrics/get?$params") ?: return null
         return runCatching {
-            LyricsConverter.parseLyricsPlusJson(body).takeIf { it.second.isNotEmpty() }
+            val root = json.parseToJsonElement(body).jsonObject
+            // Guard against wrong-track matches when metadata is returned
+            val meta = root["metadata"]?.jsonObject
+            val metaTitle = meta?.get("title")?.jsonPrimitive?.content
+            val metaArtist = meta?.get("artist")?.jsonPrimitive?.content
+            if (!metaTitle.isNullOrBlank() && !metaArtist.isNullOrBlank()) {
+                val cand = CatalogTrack(
+                    id = "lp",
+                    title = metaTitle,
+                    artist = metaArtist,
+                    album = meta["album"]?.jsonPrimitive?.content,
+                    durationMs = parseClockDurationMs(meta["totalDuration"]?.jsonPrimitive?.content),
+                )
+                if (TrackMatcher.score(track, cand) < 0.62f) {
+                    log("LyricsPlus rejected mismatch: '$metaTitle' by '$metaArtist'")
+                    return@runCatching null
+                }
+            }
+            LyricsConverter.parseLyricsPlusJson(body).second.takeIf { it.isNotEmpty() }
         }.getOrNull()
     }
 
-    private fun fetchNetEase(title: String, artist: String): Pair<Boolean, String>? {
-        val kw = enc("$title $artist".trim())
-        val search = httpGet("https://music.163.com/api/cloudsearch/pc?s=$kw&type=1&limit=3") ?: return null
-        val songId = runCatching {
-            json.parseToJsonElement(search).jsonObject["result"]?.jsonObject
-                ?.get("songs")?.jsonArray?.firstOrNull()?.jsonObject
-                ?.get("id")?.jsonPrimitive?.content
-        }.getOrNull() ?: return null
+    private fun fetchNetEase(track: TrackQuery): Pair<Boolean, String>? {
+        val artist = track.artists.firstOrNull().orEmpty()
+        val kw = enc("${track.title} $artist".trim())
+        val search = httpGet("https://music.163.com/api/cloudsearch/pc?s=$kw&type=1&limit=5") ?: return null
+        val candidates = runCatching {
+            val songs = json.parseToJsonElement(search).jsonObject["result"]?.jsonObject
+                ?.get("songs")?.jsonArray ?: return@runCatching emptyList()
+            songs.mapNotNull { el ->
+                val obj = el.jsonObject
+                val id = obj["id"]?.jsonPrimitive?.content ?: return@mapNotNull null
+                val name = obj["name"]?.jsonPrimitive?.content.orEmpty()
+                val artists = obj["ar"]?.jsonArray?.mapNotNull {
+                    it.jsonObject["name"]?.jsonPrimitive?.content
+                }?.joinToString(", ").orEmpty()
+                val album = obj["al"]?.jsonObject?.get("name")?.jsonPrimitive?.content
+                val durMs = obj["dt"]?.jsonPrimitive?.content?.toLongOrNull()
+                CatalogTrack(id, name, artists, album, durMs)
+            }
+        }.getOrDefault(emptyList())
 
-        val resp = httpGet("https://music.163.com/api/song/lyric?id=$songId&lv=1&yv=1&tv=1") ?: return null
+        val matched = TrackMatcher.best(track, candidates)?.track ?: return null
+        val resp = httpGet("https://music.163.com/api/song/lyric?id=${matched.id}&lv=1&yv=1&tv=1") ?: return null
         return runCatching {
             val root = json.parseToJsonElement(resp).jsonObject
             val yrc = root["yrc"]?.jsonObject?.get("lyric")?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
@@ -298,18 +371,27 @@ class SmoothLyricsModule : LyricsModule, ModuleFields {
         }.getOrNull()
     }
 
-    private fun fetchKuGou(title: String, artist: String, durationSec: Int): Triple<Boolean, List<LyricsTimingFixer.LyricLine>, String?>? {
-        val kw = enc("$artist - $title".trim(' ', '-'))
-        val durMs = durationSec * 1000
+    private fun fetchKuGou(track: TrackQuery): Pair<List<LyricsTimingFixer.LyricLine>, String?>? {
+        val artist = track.artists.firstOrNull().orEmpty()
+        val durMs = track.durationMs ?: 0L
+        val kw = enc("$artist - ${track.title}".trim(' ', '-'))
         val search = httpGet("https://lyrics.kugou.com/search?ver=1&man=yes&client=pc&keyword=$kw&duration=$durMs")
             ?: return null
-        val (id, key) = runCatching {
-            val cand = json.parseToJsonElement(search).jsonObject["candidates"]?.jsonArray
-                ?.firstOrNull()?.jsonObject ?: return@runCatching null
-            val cid = cand["id"]?.jsonPrimitive?.content ?: return@runCatching null
-            val akey = cand["accesskey"]?.jsonPrimitive?.content ?: return@runCatching null
-            cid to akey
-        }.getOrNull() ?: return null
+        val candidateList = runCatching {
+            val arr = json.parseToJsonElement(search).jsonObject["candidates"]?.jsonArray ?: return@runCatching emptyList()
+            arr.take(5).mapNotNull { el ->
+                val obj = el.jsonObject
+                val id = obj["id"]?.jsonPrimitive?.content ?: return@mapNotNull null
+                val key = obj["accesskey"]?.jsonPrimitive?.content ?: return@mapNotNull null
+                val song = obj["song"]?.jsonPrimitive?.content.orEmpty()
+                val singer = obj["singer"]?.jsonPrimitive?.content.orEmpty()
+                val cDur = obj["duration"]?.jsonPrimitive?.content?.toLongOrNull()
+                CatalogTrack("$id|$key", song, singer, durationMs = cDur)
+            }
+        }.getOrDefault(emptyList())
+
+        val matched = TrackMatcher.best(track, candidateList)?.track ?: return null
+        val (id, key) = matched.id.split('|', limit = 2).takeIf { it.size == 2 } ?: return null
 
         val krcResp = httpGet("https://lyrics.kugou.com/download?ver=1&client=pc&id=$id&accesskey=$key&fmt=krc&charset=utf8")
         if (krcResp != null) {
@@ -318,7 +400,7 @@ class SmoothLyricsModule : LyricsModule, ModuleFields {
                     ?: return@runCatching emptyList()
                 LyricsConverter.decodeKuGouKrc(Base64.getDecoder().decode(b64))
             }.getOrDefault(emptyList())
-            if (lines.isNotEmpty()) return Triple(true, lines, null)
+            if (lines.isNotEmpty()) return lines to null
         }
 
         val lrcResp = httpGet("https://lyrics.kugou.com/download?ver=1&client=pc&id=$id&accesskey=$key&fmt=lrc&charset=utf8")
@@ -328,28 +410,41 @@ class SmoothLyricsModule : LyricsModule, ModuleFields {
                 ?: return@runCatching null
             String(Base64.getDecoder().decode(b64), Charsets.UTF_8).takeIf { it.isNotBlank() }
         }.getOrNull() ?: return null
-        return Triple(false, emptyList(), lrc)
+        return emptyList<LyricsTimingFixer.LyricLine>() to lrc
     }
 
-    private fun fetchMusixmatch(title: String, artist: String, durationSec: Int): String? {
+    private fun fetchMusixmatch(track: TrackQuery): String? {
         val token = getOrRefreshMusixmatchToken() ?: return null
-        val params = buildString {
+        val artist = track.artists.firstOrNull().orEmpty()
+        val searchParams = buildString {
             append("app_id=web-desktop-app-v1.0")
             append("&usertoken=").append(enc(token))
-            append("&q_track=").append(enc(title))
+            append("&q_track=").append(enc(track.title))
             if (artist.isNotEmpty()) append("&q_artist=").append(enc(artist))
-            if (durationSec > 0) append("&q_duration=").append(durationSec)
-            append("&format=json")
+            append("&page_size=5&s_track_rating=desc&format=json")
         }
-        val body = httpGet("https://apic-desktop.musixmatch.com/ws/1.1/macro.subtitles.get?$params") ?: return null
+        val searchBody = httpGet("https://apic-desktop.musixmatch.com/ws/1.1/track.search?$searchParams") ?: return null
+        val candidates = runCatching {
+            val list = json.parseToJsonElement(searchBody).jsonObject["message"]?.jsonObject
+                ?.get("body")?.jsonObject?.get("track_list")?.jsonArray ?: return@runCatching emptyList()
+            list.mapNotNull { el ->
+                val t = el.jsonObject["track"]?.jsonObject ?: return@mapNotNull null
+                val tid = t["track_id"]?.jsonPrimitive?.content ?: return@mapNotNull null
+                val name = t["track_name"]?.jsonPrimitive?.content.orEmpty()
+                val art = t["artist_name"]?.jsonPrimitive?.content.orEmpty()
+                val alb = t["album_name"]?.jsonPrimitive?.content
+                val lenSec = t["track_length"]?.jsonPrimitive?.content?.toLongOrNull()
+                CatalogTrack(tid, name, art, alb, lenSec?.times(1000L))
+            }
+        }.getOrDefault(emptyList())
+
+        val matched = TrackMatcher.best(track, candidates)?.track ?: return null
+        val subParams = "app_id=web-desktop-app-v1.0&usertoken=${enc(token)}&track_id=${matched.id}&subtitle_format=lrc&format=json"
+        val subBody = httpGet("https://apic-desktop.musixmatch.com/ws/1.1/track.subtitle.get?$subParams") ?: return null
         return runCatching {
-            val calls = json.parseToJsonElement(body).jsonObject["message"]?.jsonObject
-                ?.get("body")?.jsonObject?.get("macro_calls")?.jsonObject ?: return@runCatching null
-            calls["track.subtitles.get"]?.jsonObject
-                ?.get("message")?.jsonObject?.get("body")?.jsonObject
-                ?.get("subtitle_list")?.jsonArray?.firstOrNull()?.jsonObject
-                ?.get("subtitle")?.jsonObject?.get("subtitle_body")?.jsonPrimitive?.content
-                ?.takeIf { it.isNotBlank() }
+            json.parseToJsonElement(subBody).jsonObject["message"]?.jsonObject
+                ?.get("body")?.jsonObject?.get("subtitle")?.jsonObject
+                ?.get("subtitle_body")?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
         }.getOrNull()
     }
 
@@ -371,28 +466,45 @@ class SmoothLyricsModule : LyricsModule, ModuleFields {
         return token
     }
 
-    private fun fetchSimpMusic(videoId: String?): String? {
-        val vid = videoId?.takeIf { it.isNotBlank() } ?: return null
+    private fun fetchSimpMusic(track: TrackQuery): String? {
+        val vid = track.videoId?.takeIf { it.isNotBlank() } ?: return null
         val body = httpGet("https://api-lyrics.simpmusic.org/v1/${enc(vid)}") ?: return null
         return runCatching {
-            json.parseToJsonElement(body).jsonObject["data"]?.jsonArray
-                ?.firstOrNull()?.jsonObject?.get("syncedLyrics")?.jsonPrimitive?.content
+            val arr = json.parseToJsonElement(body).jsonObject["data"]?.jsonArray ?: return@runCatching null
+            arr.firstOrNull()?.jsonObject?.get("syncedLyrics")?.jsonPrimitive?.content
                 ?.takeIf { it.isNotBlank() }
         }.getOrNull()
     }
 
-    private fun fetchLrcLib(title: String, artist: String, album: String?, durationSec: Int): String? {
+    private fun fetchLrcLib(track: TrackQuery): String? {
+        val artist = track.artists.firstOrNull().orEmpty()
+        val durationSec = track.durationMs?.div(1000L)?.toInt() ?: 0
         val params = buildString {
-            append("track_name=").append(enc(title))
+            append("track_name=").append(enc(track.title))
             if (artist.isNotEmpty()) append("&artist_name=").append(enc(artist))
-            if (!album.isNullOrBlank()) append("&album_name=").append(enc(album))
+            if (!track.album.isNullOrBlank()) append("&album_name=").append(enc(track.album!!))
             if (durationSec > 0) append("&duration=").append(durationSec)
         }
         val body = httpGet("https://lrclib.net/api/get?$params") ?: return null
         return runCatching {
             val obj = json.parseToJsonElement(body).jsonObject
+            val respDur = obj["duration"]?.jsonPrimitive?.content?.toDoubleOrNull()
+            if (respDur != null && durationSec > 0 && abs(respDur - durationSec) > 4.0) return@runCatching null
             obj["syncedLyrics"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
                 ?: obj["plainLyrics"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
+        }.getOrNull()
+    }
+
+    private fun parseClockDurationMs(raw: String?): Long? {
+        if (raw.isNullOrBlank()) return null
+        val parts = raw.trim().split(':')
+        return runCatching {
+            val sec = when (parts.size) {
+                3 -> parts[0].toDouble() * 3600.0 + parts[1].toDouble() * 60.0 + parts[2].toDouble()
+                2 -> parts[0].toDouble() * 60.0 + parts[1].toDouble()
+                else -> raw.toDouble()
+            }
+            (sec * 1000.0).toLong()
         }.getOrNull()
     }
 
@@ -406,7 +518,7 @@ class SmoothLyricsModule : LyricsModule, ModuleFields {
         if (h != null) {
             val resp = h.http(HttpRequest(url = url, headers = allHeaders))
             if (resp.code !in 200..299) {
-                h.log("HTTP ${resp.code} $url")
+                h.log("[SmoothLyrics] HTTP ${resp.code} $url")
                 return@runCatching null
             }
             resp.body.decodeToString()
@@ -425,4 +537,16 @@ class SmoothLyricsModule : LyricsModule, ModuleFields {
     }
 
     private fun enc(s: String): String = URLEncoder.encode(s, "UTF-8")
+
+    companion object {
+        const val ID_APPLE_DIRECT = "smooth-apple-music"
+        const val ID_UNISON = "smooth-unison"
+        const val ID_BETTERLYRICS = "smooth-betterlyrics"
+        const val ID_LYRICSPLUS = "smooth-lyricsplus"
+        const val ID_NETEASE = "smooth-netease"
+        const val ID_KUGOU = "smooth-kugou"
+        const val ID_MUSIXMATCH = "smooth-musixmatch"
+        const val ID_SIMPMUSIC = "smooth-simpmusic"
+        const val ID_LRCLIB = "smooth-lrclib"
+    }
 }
