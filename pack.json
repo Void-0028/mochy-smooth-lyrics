@@ -1,9 +1,9 @@
 {
   "packId": "com.mochyy.pack.smooth.lyrics",
   "name": "Smooth Lyrics",
-  "version": "3.3.0",
-  "versionCode": 10,
-  "description": "Parallel-first Smooth Auto picker + 15 individual lyrics providers (including Apple Music Direct, lrc.red, Deezer word-sync, AMLL TTML DB, Genius fixed, lyrics.ovh) with instant caching, fixed word end times, and 100+ language romanization.",
+  "version": "3.4.0",
+  "versionCode": 11,
+  "description": "Parallel-first Smooth Auto picker + 15 individual providers with raw script-consensus dub protection, keyless single-call batched romanization (Google dt=rm), fixed word end times, and instant switch caching.",
   "author": "Community",
   "sourceUrl": "https://github.com/Void-0028/mochy-smooth-lyrics",
   "moduleApiVersion": 4,
@@ -42,7 +42,7 @@
           "description": "Converts non-English scripts into English letters while keeping word/line sync.",
           "options": [
             { "id": "off", "label": "Off", "description": "Keep original script." },
-            { "id": "auto", "label": "Auto (Online + Offline)", "description": "100+ languages via Google dt=rm with instant offline fallback." },
+            { "id": "auto", "label": "Auto (Online + Offline)", "description": "Keyless batched Google dt=rm (1-2 calls/song) with offline fallback." },
             { "id": "offline", "label": "Offline Only", "description": "Instant Unicode tables (no network request)." }
           ]
         },

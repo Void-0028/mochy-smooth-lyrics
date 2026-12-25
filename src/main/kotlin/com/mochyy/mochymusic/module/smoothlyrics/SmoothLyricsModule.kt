@@ -39,23 +39,15 @@ import kotlin.math.abs
 import kotlin.math.roundToLong
 
 /**
- * Smooth Lyrics v3.3.0
+ * Smooth Lyrics v3.4.0
  *
- * - 16 providers (1 Smart Auto Parallel + 15 individual sources):
- *     Smooth Auto (Parallel), Apple Music Direct, lrc.red, Unison, LyricsPlus/YouLyPlus,
- *     BetterLyrics TTML, amll-ttml-db, Deezer (anonymous word-sync), NetEase YRC, KuGou KRC,
- *     QQ Music, Musixmatch, SimpMusic, LrcLib, Genius Plain, lyrics.ovh Plain.
- * - Parallel-first engine: Smooth Auto (Parallel) races all healthy providers simultaneously,
- *   returns the highest-priority word-synced hit quickly (with short grace window for top tier),
- *   and lets every other provider keep finishing into resultCache so Switch Provider is instant (0ms).
- * - Fixed Apple Music Direct: full Chrome web-player headers (Origin + Referer + Chrome UA),
- *   Media-User-Token cleanup/URL-decoding, auto-detected user storefront (/v1/me/storefront),
- *   %20 encoding, /syllable-lyrics -> /lyrics fallback, and 401 refresh retry.
- * - Fixed Genius Plain parser: real <div>-depth walker + strips data-exclude-from-selection headers
- *   (fixes "46 ContributorsTranslationsPortuguês..." bug).
- * - Added lyrics.ovh Plain fallback #2 (live-verified English, Hindi, Malayalam).
- * - Added amll-ttml-db syllable-synced TTML (3,540-song index cached 6h in memory).
- * - Parallelized Deezer cold-start anonymous JWT fetch alongside ISRC lookup.
+ * - Keyless single-call batched romanization (Google dt=rm with " [[#]] " delimiter + explicit sl=
+ *   + macron stripping): 1-2 HTTP requests per song instead of 40-60, avoiding rate limits completely.
+ * - Raw-first caching: parallel providers fetch & cache RAW original-script lyrics so:
+ *     (1) zero wasted Google dt=rm calls on losing providers; only the displayed winner gets romanized!
+ *     (2) wrong-script dubs (e.g. Telugu returned for Tamil "Manasellam Mazhaiye" when LyricsPlus
+ *         omits metadata) are caught BEFORE romanization hides the script mismatch.
+ * - 16 providers (Smooth Auto Parallel + 15 individual sources).
  */
 class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, ModuleArt {
     override val adds: Set<ModuleFeature> = setOf(ModuleFeature.Lyrics)
@@ -65,8 +57,8 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
     override val info = ModuleInfo(
         id = "smooth-lyrics",
         name = "Smooth Lyrics (Multi-Source)",
-        description = "Parallel auto-picker + 15 individual providers (Apple Music, lrc.red, Deezer, AMLL, BetterLyrics, LyricsPlus, Unison, NetEase, KuGou, QQ, LrcLib, Genius, lyrics.ovh) with fixed word end times & hybrid romanization.",
-        version = "3.3.0",
+        description = "Parallel auto-picker + 15 individual providers with raw script-consensus guard, keyless single-call romanization, fixed word end times, and instant switch caching.",
+        version = "3.4.0",
         author = "Community",
         sourceUrl = "https://github.com/Void-0028/mochy-smooth-lyrics",
     )
@@ -112,7 +104,7 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
             description = "Converts non-English scripts (Malayalam, Tamil, Hindi, JP, KR, CN, Arabic, etc.) into English letters while keeping sync.",
             options = listOf(
                 StreamOption("off", "Off", "Keep original script (use Mochy's built-in romanizer)."),
-                StreamOption("auto", "Auto (Online + Offline)", "100+ languages via Google dt=rm with instant offline fallback."),
+                StreamOption("auto", "Auto (Online + Offline)", "Keyless batched Google dt=rm (1-2 calls/song) with offline fallback."),
                 StreamOption("offline", "Offline Only", "Instant <5ms Unicode tables (no network request)."),
             ),
         ),
@@ -139,14 +131,16 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
         ),
     )
 
-    private data class CacheEntry(val value: String?, val expiresAtMs: Long)
+    private data class RawEntry(val text: String?, val verified: Boolean, val script: String, val expiresAtMs: Long)
+    private data class RomanizedEntry(val value: String?, val expiresAtMs: Long)
     private data class LrcRedHit(val isrc: String, val title: String, val artist: String, val album: String?, val durationMs: Long?)
     private data class LrcRedSearchCache(val hits: List<LrcRedHit>, val expiresAtMs: Long)
     private data class AmllEntry(val file: String, val title: String, val artist: String, val album: String?)
-    private data class RaceOutcome(val id: String, val tier: Int, val rank: Int, val text: String?)
+    private data class RaceOutcome(val id: String, val tier: Int, val rank: Int, val text: String?, val verified: Boolean, val script: String)
 
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
-    private val resultCache = ConcurrentHashMap<String, CacheEntry>()
+    private val rawResultCache = ConcurrentHashMap<String, RawEntry>()
+    private val romanizedCache = ConcurrentHashMap<String, RomanizedEntry>()
     private val lrcRedSearchCache = ConcurrentHashMap<String, LrcRedSearchCache>()
     private val prefetchedSongs = ConcurrentHashMap<String, Long>()
     private val prefetchScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -181,7 +175,8 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
             SmoothLyricsConfig.appleStorefront = ""
         }
         values["apple_music_dev_token"]?.let { SmoothLyricsConfig.appleMusicDevTokenOverride = it.trim() }
-        resultCache.clear()
+        rawResultCache.clear()
+        romanizedCache.clear()
         prefetchedSongs.clear()
         mxmBlockedUntilMs = 0L
         simpMusicBlockedUntilMs = 0L
@@ -198,30 +193,29 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
             return fetchAutoParallel(track)
         }
 
-        // Kick off non-blocking parallel prefetch for all sibling providers so
-        // Mochy's sequential fallback & Switch Provider picker hit cache in 0ms.
+        // Kick off non-blocking parallel prefetch (RAW only — zero wasted romanization calls!)
         launchBackgroundPrefetch(track, skipId = providerId)
-        return fetchSingleCached(providerId, track)
+        val raw = fetchSingleRawCached(providerId, track)?.text ?: return null
+        return applyRomanizationCached(providerId, track, raw)
     }
 
     /**
-     * Launches all 15 individual providers simultaneously on [prefetchScope] (so slower
-     * providers keep finishing into [resultCache] even after the winner returns early).
-     * Picks the best hit quickly by priority tier:
-     *   - Tier 3 (word/syllable-synced) > Tier 2 (line-synced) > Tier 1 (plain)
-     *   - High-priority word-sync returns immediately; mid-tier word-sync waits up to 350ms
-     *     for higher-priority sources to land.
-     *   - Line-sync waits up to 2.5s for any word-sync before returning.
+     * Launches all 15 individual providers simultaneously on [prefetchScope] fetching RAW
+     * (un-romanized) lyrics so:
+     *   1. Script/language consensus catches wrong-language dubs (e.g. Telugu vs Tamil).
+     *   2. Only the winning lyrics actually get romanized (zero rate-limit waste!).
+     *   3. Slower providers keep finishing into [rawResultCache] for instant 0ms switching.
      */
     private suspend fun fetchAutoParallel(track: TrackQuery): String? {
         val rawTitle = track.title.trim()
         if (rawTitle.isEmpty()) return null
 
-        val autoCacheKey = buildCacheKey(ID_AUTO_PARALLEL, track)
+        val modeId = SmoothLyricsConfig.romanizeMode
+        val autoRomKey = "${buildRawCacheKey(ID_AUTO_PARALLEL, track)}|$modeId"
         val now = System.currentTimeMillis()
-        resultCache[autoCacheKey]?.let { entry ->
+        romanizedCache[autoRomKey]?.let { entry ->
             if (now < entry.expiresAtMs) return entry.value
-            resultCache.remove(autoCacheKey)
+            romanizedCache.remove(autoRomKey)
         }
 
         val channel = Channel<RaceOutcome>(capacity = Channel.UNLIMITED)
@@ -230,67 +224,118 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
 
         for ((rank, id) in activeIds.withIndex()) {
             prefetchScope.launch {
-                val res = withTimeoutOrNull(PER_PROVIDER_TIMEOUT_MS) {
-                    runCatching { fetchSingleCached(id, track) }.getOrNull()
-                }?.takeIf { it.isNotBlank() }
+                val entry = withTimeoutOrNull(PER_PROVIDER_TIMEOUT_MS) {
+                    runCatching { fetchSingleRawCached(id, track) }.getOrNull()
+                }
+                val res = entry?.text?.takeIf { it.isNotBlank() }
                 val tier = if (res != null) syncTierOf(res) else 0
-                channel.trySend(RaceOutcome(id, tier, rank, res))
+                channel.trySend(RaceOutcome(id, tier, rank, res, entry?.verified ?: false, entry?.script ?: "UNKNOWN"))
             }
         }
 
-        var bestWord: RaceOutcome? = null
-        var bestLine: RaceOutcome? = null
-        var bestPlain: RaceOutcome? = null
+        val hits = mutableListOf<RaceOutcome>()
         val startMs = System.currentTimeMillis()
         var wordGraceDeadlineMs = Long.MAX_VALUE
 
         while (remaining > 0) {
             val elapsedMs = System.currentTimeMillis() - startMs
             val hardLeft = (AUTO_HARD_TIMEOUT_MS - elapsedMs).coerceAtLeast(1L)
+            val bestWordSoFar = hits.filter { it.tier == 3 }.minByOrNull { it.rank }
+            val hasVerifiedTopWord = hits.any { it.tier == 3 && it.verified && it.rank <= 2 }
+            val hasAnyLine = hits.any { it.tier == 2 }
+
             val waitMs = when {
-                bestWord != null -> (wordGraceDeadlineMs - System.currentTimeMillis()).coerceAtLeast(0L).coerceAtMost(hardLeft)
-                bestLine != null && elapsedMs < AUTO_WORD_WAIT_MS -> (AUTO_WORD_WAIT_MS - elapsedMs).coerceAtMost(hardLeft)
-                bestLine != null -> 0L
+                hasVerifiedTopWord && (SmoothLyricsConfig.appleMusicMediaUserToken.isBlank() || hits.any { it.rank == 0 && it.tier == 3 }) -> 0L
+                bestWordSoFar != null -> (wordGraceDeadlineMs - System.currentTimeMillis()).coerceAtLeast(0L).coerceAtMost(hardLeft)
+                hasAnyLine && elapsedMs < AUTO_WORD_WAIT_MS -> (AUTO_WORD_WAIT_MS - elapsedMs).coerceAtMost(hardLeft)
+                hasAnyLine -> 0L
                 else -> hardLeft
             }
             if (waitMs <= 0L) break
 
             val event = withTimeoutOrNull(waitMs) { channel.receive() } ?: break
             remaining--
-            val txt = event.text ?: continue
-            when (event.tier) {
-                3 -> {
-                    val cur = bestWord
-                    if (cur == null || event.rank < cur.rank) bestWord = event
-                    // Top-tier word sync (Apple Direct / lrc.red / Unison / LyricsPlus / BetterLyrics)
-                    // with rank <= 4 returns instantly once Apple Direct isn't expected or already done
-                    if (event.rank == 0 || (event.rank <= 2 && SmoothLyricsConfig.appleMusicMediaUserToken.isBlank())) {
-                        break
-                    }
-                    if (wordGraceDeadlineMs == Long.MAX_VALUE) {
-                        wordGraceDeadlineMs = System.currentTimeMillis() + WORD_GRACE_WINDOW_MS
-                    }
-                }
-                2 -> {
-                    val cur = bestLine
-                    if (cur == null || event.rank < cur.rank) bestLine = event
-                }
-                1 -> {
-                    val cur = bestPlain
-                    if (cur == null || event.rank < cur.rank) bestPlain = event
+            if (event.text != null) {
+                hits.add(event)
+                if (event.tier == 3 && wordGraceDeadlineMs == Long.MAX_VALUE) {
+                    // Give unverified hits (e.g. LyricsPlus with null metadata) a wider window
+                    // so verified providers (e.g. LrcLib/lrc.red/BetterLyrics) arrive to catch dubs.
+                    val grace = if (event.verified) WORD_GRACE_WINDOW_MS else UNVERIFIED_GRACE_WINDOW_MS
+                    wordGraceDeadlineMs = System.currentTimeMillis() + grace
                 }
             }
         }
 
-        val winner = bestWord ?: bestLine ?: bestPlain
-        if (winner != null) {
-            log("AutoParallel winner for '${track.title}': ${winner.id} (tier=${winner.tier}, ${System.currentTimeMillis() - startMs}ms)")
-            putResultCache(autoCacheKey, winner.text)
-        } else if (remaining == 0) {
-            putResultCache(autoCacheKey, null)
+        val winner = selectBestByScriptAndTier(track, hits)
+        if (winner != null && winner.text != null) {
+            log("AutoParallel winner for '${track.title}': ${winner.id} (tier=${winner.tier}, verified=${winner.verified}, script=${winner.script}, ${System.currentTimeMillis() - startMs}ms)")
+            val finalLyrics = applyRomanizationCached(winner.id, track, winner.text)
+            putRomanizedCache(autoRomKey, finalLyrics)
+            return finalLyrics
         }
-        return winner?.text
+        if (remaining == 0) {
+            putRomanizedCache(autoRomKey, null)
+        }
+        return null
     }
+
+    /**
+     * Picks the best hit across parallel raw candidates, guarding against wrong-language dubs:
+     * - An unverified candidate (e.g. LyricsPlus with null metadata) in native script A is
+     *   dropped whenever ANY verified candidate exists in a different native script B.
+     * - If multiple verified native scripts appear, prefers the title/album script or majority
+     *   (excluding Chinese services voting HAN unless title/artist contains HAN).
+     * - Within eligible candidates: Word-synced > Line-synced > Plain, then priority order.
+     */
+    private fun selectBestByScriptAndTier(track: TrackQuery, hits: List<RaceOutcome>): RaceOutcome? {
+        if (hits.isEmpty()) return null
+        if (hits.size == 1) return hits.first()
+
+        val metaScript = HybridRomanizer.detectDominantScript(
+            listOfNotNull(track.title, track.artists.joinToString(" "), track.album).joinToString(" ")
+        ).takeIf { isNativeScript(it) }
+
+        val verifiedNativeScripts = hits.filter { it.verified && isNativeScript(it.script) }
+            .filterNot { it.script == "HAN" && it.id in CHINESE_IDS && metaScript != "HAN" && metaScript != "KANA" }
+            .map { it.script }
+            .toSet()
+
+        // Drop unverified hits whose native script conflicts with any verified native script
+        val safeHits = hits.filter { cand ->
+            if (cand.verified || !isNativeScript(cand.script)) true
+            else verifiedNativeScripts.isEmpty() || cand.script in verifiedNativeScripts
+        }.ifEmpty { hits }
+
+        // If a native script consensus exists (from metadata or verified sources), prefer it
+        val targetScript = when {
+            metaScript != null && safeHits.any { sameScriptFamily(it.script, metaScript) } -> metaScript
+            verifiedNativeScripts.size == 1 -> verifiedNativeScripts.first()
+            verifiedNativeScripts.size > 1 -> {
+                safeHits.filter { it.verified && it.script in verifiedNativeScripts }
+                    .groupingBy { it.script }.eachCount()
+                    .maxByOrNull { it.value }?.key
+            }
+            else -> null
+        }
+
+        val pool = if (targetScript != null) {
+            safeHits.filter { sameScriptFamily(it.script, targetScript) }
+                .ifEmpty { safeHits }
+        } else {
+            safeHits
+        }
+
+        return pool.maxWithOrNull(
+            compareBy<RaceOutcome> { it.tier }
+                .thenBy { if (it.verified) 1 else 0 }
+                .thenByDescending { it.rank },
+        )
+    }
+
+    private fun isNativeScript(script: String): Boolean = script != "LATIN" && script != "UNKNOWN"
+
+    private fun sameScriptFamily(a: String, b: String): Boolean =
+        a == b || (a in CJK_SCRIPTS && b in CJK_SCRIPTS)
 
     private fun launchBackgroundPrefetch(track: TrackQuery, skipId: String) {
         val songKey = songPrefetchKey(track)
@@ -302,29 +347,28 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
         }
         prefetchedSongs[songKey] = now + PREFETCH_COOLDOWN_MS
 
-        // Pre-warm all healthy non-last-resort providers + Genius in parallel (skip slow lyrics.ovh unless needed)
+        // Pre-warm raw lyrics only (zero wasted romanization requests!)
         for (id in INDIVIDUAL_PRIORITY) {
             if (id == skipId || id == ID_LYRICS_OVH) continue
             prefetchScope.launch {
                 withTimeoutOrNull(PER_PROVIDER_TIMEOUT_MS) {
-                    runCatching { fetchSingleCached(id, track) }
+                    runCatching { fetchSingleRawCached(id, track) }
                 }
             }
         }
     }
 
-    private suspend fun fetchSingleCached(providerId: String, track: TrackQuery): String? {
+    private suspend fun fetchSingleRawCached(providerId: String, track: TrackQuery): RawEntry? {
         val rawTitle = track.title.trim()
         if (rawTitle.isEmpty()) return null
 
         val modeId = SmoothLyricsConfig.timingMode
-        val romModeId = SmoothLyricsConfig.romanizeMode
         val preserveAgents = SmoothLyricsConfig.preserveAgents
-        val cacheKey = buildCacheKey(providerId, track)
+        val rawKey = buildRawCacheKey(providerId, track)
         val now = System.currentTimeMillis()
-        resultCache[cacheKey]?.let { entry ->
-            if (now < entry.expiresAtMs) return entry.value
-            resultCache.remove(cacheKey)
+        rawResultCache[rawKey]?.let { entry ->
+            if (now < entry.expiresAtMs) return entry
+            rawResultCache.remove(rawKey)
         }
 
         val cleaned = cleanTrackTitle(rawTitle)
@@ -343,63 +387,170 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
         }
 
         val mode = LyricsTimingFixer.TimingMode.fromId(modeId)
-        val romMode = HybridRomanizer.Mode.fromId(romModeId)
+        val offRom = HybridRomanizer.Mode.OFF
 
-        val result = when (providerId) {
-            ID_APPLE_DIRECT -> fetchAppleMusicDirect(cleanTrack)?.let { formatTtml(it, mode, romMode, preserveAgents) }
+        val (result, verified) = when (providerId) {
+            ID_APPLE_DIRECT -> fetchAppleMusicDirect(cleanTrack)?.let { formatTtml(it, mode, offRom, preserveAgents) } to true
             ID_LRCRED -> fetchLrcRedTtml(cleanTrack, track.takeIf { hasDifferentClean })?.let {
-                formatTtml(it, mode, romMode, preserveAgents)
-            }
+                formatTtml(it, mode, offRom, preserveAgents)
+            } to true
             ID_UNISON -> fetchUnison(track)?.let { (credit, raw) ->
-                formatAny(raw, mode, romMode, preserveAgents, listOfNotNull(credit))
-            }
+                formatAny(raw, mode, offRom, preserveAgents, listOfNotNull(credit))
+            } to true
             ID_LYRICSPLUS -> {
-                val lines = fetchLyricsPlus(cleanTrack)
+                val res = fetchLyricsPlus(cleanTrack)
                     ?: if (hasDifferentClean) fetchLyricsPlus(track) else null
-                lines?.let { emitLines(it, mode, romMode, preserveAgents) }
+                if (res != null) emitLines(res.first, mode, offRom, preserveAgents) to res.second
+                else null to false
             }
-            ID_BETTERLYRICS -> fetchBetterLyricsTtml(cleanTrack)?.let { formatTtml(it, mode, romMode, preserveAgents) }
-            ID_AMLL_TTML -> fetchAmllTtml(cleanTrack)?.let { formatTtml(it, mode, romMode, preserveAgents) }
+            ID_BETTERLYRICS -> fetchBetterLyricsTtml(cleanTrack)?.let { formatTtml(it, mode, offRom, preserveAgents) } to true
+            ID_AMLL_TTML -> fetchAmllTtml(cleanTrack)?.let { formatTtml(it, mode, offRom, preserveAgents) } to true
             ID_DEEZER -> fetchDeezer(cleanTrack, track)?.let { (lines, raw) ->
                 when {
-                    lines.isNotEmpty() -> emitLines(lines, mode, romMode, preserveAgents)
-                    !raw.isNullOrBlank() -> formatAny(raw, mode, romMode, preserveAgents)
+                    lines.isNotEmpty() -> emitLines(lines, mode, offRom, preserveAgents)
+                    !raw.isNullOrBlank() -> formatAny(raw, mode, offRom, preserveAgents)
                     else -> null
                 }
-            }
+            } to true
             ID_NETEASE -> fetchNetEase(cleanTrack)?.let { (isYrc, payload) ->
-                if (isYrc) emitLines(LyricsConverter.parseNetEaseYrc(payload), mode, romMode, preserveAgents)
-                else formatAny(payload, mode, romMode, preserveAgents)
-            }
+                if (isYrc) emitLines(LyricsConverter.parseNetEaseYrc(payload), mode, offRom, preserveAgents)
+                else formatAny(payload, mode, offRom, preserveAgents)
+            } to true
             ID_KUGOU -> fetchKuGou(cleanTrack)?.let { (lines, rawLrc) ->
                 when {
-                    lines.isNotEmpty() -> emitLines(lines, mode, romMode, preserveAgents)
-                    !rawLrc.isNullOrBlank() -> formatAny(rawLrc, mode, romMode, preserveAgents)
+                    lines.isNotEmpty() -> emitLines(lines, mode, offRom, preserveAgents)
+                    !rawLrc.isNullOrBlank() -> formatAny(rawLrc, mode, offRom, preserveAgents)
                     else -> null
                 }
-            }
-            ID_QQMUSIC -> fetchQqMusic(cleanTrack)?.let { formatAny(it, mode, romMode, preserveAgents) }
-            ID_MUSIXMATCH -> fetchMusixmatch(cleanTrack)?.let { formatAny(it, mode, romMode, preserveAgents) }
-            ID_SIMPMUSIC -> fetchSimpMusic(track)?.let { formatAny(it, mode, romMode, preserveAgents) }
+            } to true
+            ID_QQMUSIC -> fetchQqMusic(cleanTrack)?.let { formatAny(it, mode, offRom, preserveAgents) } to true
+            ID_MUSIXMATCH -> fetchMusixmatch(cleanTrack)?.let { formatAny(it, mode, offRom, preserveAgents) } to true
+            ID_SIMPMUSIC -> fetchSimpMusic(track)?.let { formatAny(it, mode, offRom, preserveAgents) } to true
             ID_LRCLIB -> {
                 val lrc = fetchLrcLib(cleanTrack)
                     ?: if (hasDifferentClean) fetchLrcLib(track) else null
-                lrc?.let { formatAny(it, mode, romMode, preserveAgents) }
+                lrc?.let { formatAny(it, mode, offRom, preserveAgents) } to true
             }
-            ID_GENIUS -> fetchGeniusPlain(cleanTrack)?.let { romanizePlainIfNeeded(it, romMode) }
-            ID_LYRICS_OVH -> fetchLyricsOvhPlain(cleanTrack)?.let { romanizePlainIfNeeded(it, romMode) }
-            else -> null
+            ID_GENIUS -> fetchGeniusPlain(cleanTrack) to true
+            ID_LYRICS_OVH -> fetchLyricsOvhPlain(cleanTrack) to true
+            else -> null to false
         }
 
-        putResultCache(cacheKey, result)
-        return result
+        val script = if (!result.isNullOrBlank()) HybridRomanizer.detectDominantScript(result) else "UNKNOWN"
+        val ttl = if (result != null) HIT_CACHE_TTL_MS else MISS_CACHE_TTL_MS
+        val entry = RawEntry(result, verified, script, now + ttl)
+        if (rawResultCache.size > MAX_RESULT_CACHE) {
+            rawResultCache.entries.removeIf { now >= it.value.expiresAtMs }
+            if (rawResultCache.size > MAX_RESULT_CACHE) rawResultCache.clear()
+        }
+        rawResultCache[rawKey] = entry
+        return entry
     }
 
-    private fun romanizePlainIfNeeded(plain: String, romMode: HybridRomanizer.Mode): String? {
-        if (romMode == HybridRomanizer.Mode.OFF) return plain
-        val lines = plain.lines().map { LyricsTimingFixer.LyricLine(0.0, it) }
-        return HybridRomanizer.romanizeLines(lines, romMode) { httpGet(it) }
-            .joinToString("\n") { it.text }.takeIf { it.isNotBlank() }
+    /** Applies keyless batched romanization lazily ONLY to the lyrics actually shown to the user. */
+    private fun applyRomanizationCached(providerId: String, track: TrackQuery, raw: String): String {
+        val romMode = HybridRomanizer.Mode.fromId(SmoothLyricsConfig.romanizeMode)
+        if (romMode == HybridRomanizer.Mode.OFF) return raw
+        val romKey = "${buildRawCacheKey(providerId, track)}|${SmoothLyricsConfig.romanizeMode}"
+        val now = System.currentTimeMillis()
+        romanizedCache[romKey]?.let { entry ->
+            if (now < entry.expiresAtMs && entry.value != null) return entry.value
+            romanizedCache.remove(romKey)
+        }
+        val converted = romanizeFormattedLyrics(raw, romMode) ?: raw
+        putRomanizedCache(romKey, converted)
+        return converted
+    }
+
+    /** Preserves Mochy's [mm:ss.mmm]{tags}text + <word:s:e|...> pipe format while romanizing text only. */
+    private fun romanizeFormattedLyrics(raw: String, romMode: HybridRomanizer.Mode): String? {
+        if (romMode == HybridRomanizer.Mode.OFF) return raw
+        val lines = raw.lines()
+        val parsedEntries = mutableListOf<Pair<Int, String>>() // (lineIndex, pureText)
+        val headers = mutableListOf<Triple<Int, String, String>>() // (lineIndex, prefix, pureText)
+
+        for (i in lines.indices) {
+            val l = lines[i]
+            val t = l.trim()
+            if (t.isEmpty() || (t.startsWith("<") && t.endsWith(">") && ":" in t && "|" in t)) continue
+            if (t.startsWith("[unison:", ignoreCase = true)) continue
+            val m = MOCHY_LINE_REGEX.matchEntire(t)
+            if (m != null) {
+                val prefix = m.groupValues[1]
+                val body = m.groupValues[2]
+                headers.add(Triple(i, prefix, body))
+                parsedEntries.add(i to body)
+            } else {
+                parsedEntries.add(i to l)
+            }
+        }
+        if (parsedEntries.isEmpty()) return raw
+
+        val dummyLines = parsedEntries.map { LyricsTimingFixer.LyricLine(0.0, it.second) }
+        val romLines = HybridRomanizer.romanizeLines(dummyLines, romMode) { httpGet(it) }
+        val romByIndex = HashMap<Int, String>(parsedEntries.size)
+        parsedEntries.forEachIndexed { pos, pair ->
+            romByIndex[pair.first] = romLines[pos].text
+        }
+        val prefixByIndex = headers.associate { it.first to it.second }
+
+        val out = ArrayList<String>(lines.size)
+        var i = 0
+        while (i < lines.size) {
+            val orig = lines[i]
+            val romText = romByIndex[i]
+            if (romText != null) {
+                val prefix = prefixByIndex[i].orEmpty()
+                out.add(prefix + romText)
+                // If followed by a pipe-word timing line, remap word tokens safely preserving exact timestamps!
+                val next = lines.getOrNull(i + 1)?.trim()
+                if (next != null && next.startsWith("<") && next.endsWith(">") && ":" in next && "|" in next) {
+                    out.add(remapPipeTimingLine(next, romText))
+                    i += 2
+                    continue
+                }
+            } else {
+                out.add(orig)
+            }
+            i++
+        }
+        return out.joinToString("\n").takeIf { it.isNotBlank() }
+    }
+
+    private fun remapPipeTimingLine(pipeLine: String, romText: String): String {
+        val inner = pipeLine.removePrefix("<").removeSuffix(">")
+        val origTokens = inner.split('|').mapNotNull { seg ->
+            val parts = seg.split(':')
+            if (parts.size != 3) return@mapNotNull null
+            val s = parts[1].toDoubleOrNull() ?: return@mapNotNull null
+            val e = parts[2].toDoubleOrNull() ?: return@mapNotNull null
+            LyricsTimingFixer.Word(parts[0], s, e)
+        }
+        if (origTokens.isEmpty()) return pipeLine
+        val romTokens = romText.split(WHITESPACE_REGEX).filter { it.isNotEmpty() }
+        if (romTokens.isEmpty()) return pipeLine
+        val mapped = if (romTokens.size == origTokens.size) {
+            romTokens.mapIndexed { idx, tok -> tok to origTokens[idx] }
+        } else {
+            val start = origTokens.first().startSec
+            val end = maxOf(start + 0.2, origTokens.last().endSec)
+            val totalChars = romTokens.sumOf { it.length.coerceAtLeast(1) }.toDouble()
+            var cursor = start
+            romTokens.mapIndexed { idx, tok ->
+                val share = tok.length.coerceAtLeast(1) / totalChars
+                val wEnd = if (idx == romTokens.lastIndex) end else cursor + (end - start) * share
+                val w = LyricsTimingFixer.Word(tok, cursor, maxOf(cursor + 0.06, wEnd))
+                cursor = wEnd
+                tok to w
+            }
+        }
+        val safe = mapped.mapNotNull { (tok, w) ->
+            val clean = tok.replace('|', ' ').replace('<', ' ').replace('>', ' ')
+                .let { if (':' in it) it.trim(':') else it }.trim()
+            if (clean.isEmpty() || ':' in clean) return@mapNotNull null
+            "$clean:${String.format(java.util.Locale.US, "%.3f", w.startSec)}:${String.format(java.util.Locale.US, "%.3f", w.endSec)}"
+        }
+        return if (safe.isEmpty()) pipeLine else "<${safe.joinToString("|")}>"
     }
 
     private fun syncTierOf(text: String): Int {
@@ -411,10 +562,10 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
         return 1
     }
 
-    private fun buildCacheKey(providerId: String, track: TrackQuery): String {
+    private fun buildRawCacheKey(providerId: String, track: TrackQuery): String {
         val artistKey = track.artists.firstOrNull().orEmpty().trim().lowercase()
         val durSec = track.durationMs?.div(1000L) ?: 0L
-        return "$providerId|${track.title.trim().lowercase()}|$artistKey|$durSec|${track.videoId.orEmpty()}|${SmoothLyricsConfig.timingMode}|${SmoothLyricsConfig.romanizeMode}|${SmoothLyricsConfig.preserveAgents}"
+        return "$providerId|${track.title.trim().lowercase()}|$artistKey|$durSec|${track.videoId.orEmpty()}|${SmoothLyricsConfig.timingMode}|${SmoothLyricsConfig.preserveAgents}"
     }
 
     private fun songPrefetchKey(track: TrackQuery): String {
@@ -423,14 +574,14 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
         return "${track.title.trim().lowercase()}|$artistKey|$durSec|${track.videoId.orEmpty()}"
     }
 
-    private fun putResultCache(key: String, value: String?) {
+    private fun putRomanizedCache(key: String, value: String?) {
         val now = System.currentTimeMillis()
-        if (resultCache.size > MAX_RESULT_CACHE) {
-            resultCache.entries.removeIf { now >= it.value.expiresAtMs }
-            if (resultCache.size > MAX_RESULT_CACHE) resultCache.clear()
+        if (romanizedCache.size > MAX_RESULT_CACHE) {
+            romanizedCache.entries.removeIf { now >= it.value.expiresAtMs }
+            if (romanizedCache.size > MAX_RESULT_CACHE) romanizedCache.clear()
         }
         val ttl = if (value != null) HIT_CACHE_TTL_MS else MISS_CACHE_TTL_MS
-        resultCache[key] = CacheEntry(value, now + ttl)
+        romanizedCache[key] = RomanizedEntry(value, now + ttl)
     }
 
     private fun emitLines(
@@ -926,7 +1077,12 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
             sc == Character.UnicodeScript.THAI
     }
 
-    private fun fetchLyricsPlus(track: TrackQuery): List<LyricsTimingFixer.LyricLine>? {
+    /**
+     * Returns (lines, verified). LyricsPlus sometimes omits title/artist metadata completely
+     * (e.g. returning Telugu dub for Tamil "Manasellam Mazhaiye"), so verified=false lets
+     * Smooth Auto cross-check script agreement against verified sources before picking it.
+     */
+    private fun fetchLyricsPlus(track: TrackQuery): Pair<List<LyricsTimingFixer.LyricLine>, Boolean>? {
         val artist = track.artists.firstOrNull().orEmpty()
         val durationSec = track.durationMs?.div(1000L)?.toInt() ?: 0
         val params = buildString {
@@ -940,9 +1096,9 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
         return runCatching {
             val root = json.parseToJsonElement(body).jsonObject
             val meta = root["metadata"]?.jsonObject
-            val metaTitle = meta?.get("title")?.jsonPrimitive?.content
-            val metaArtist = meta?.get("artist")?.jsonPrimitive?.content
-            if (!metaTitle.isNullOrBlank() && !metaArtist.isNullOrBlank()) {
+            val metaTitle = meta?.get("title")?.jsonPrimitive?.content?.takeIf { it.isNotBlank() && it != "null" }
+            val metaArtist = meta?.get("artist")?.jsonPrimitive?.content?.takeIf { it.isNotBlank() && it != "null" }
+            val verified = if (metaTitle != null && metaArtist != null) {
                 val cand = CatalogTrack(
                     id = "lp",
                     title = metaTitle,
@@ -950,9 +1106,14 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
                     album = meta["album"]?.jsonPrimitive?.content,
                     durationMs = parseClockDurationMs(meta["totalDuration"]?.jsonPrimitive?.content),
                 )
-                if (TrackMatcher.score(track, cand) < 0.50f) return@runCatching null
+                if (TrackMatcher.score(track, cand) < 0.55f) return@runCatching null
+                true
+            } else {
+                false
             }
-            LyricsConverter.parseLyricsPlusJson(body).second.takeIf { it.isNotEmpty() }
+            val lines = LyricsConverter.parseLyricsPlusJson(body).second.takeIf { it.isNotEmpty() }
+                ?: return@runCatching null
+            lines to verified
         }.getOrNull()
     }
 
@@ -1452,6 +1613,11 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
         private const val AUTO_HARD_TIMEOUT_MS = 5_500L
         private const val AUTO_WORD_WAIT_MS = 2_500L
         private const val WORD_GRACE_WINDOW_MS = 350L
+        private const val UNVERIFIED_GRACE_WINDOW_MS = 1_200L
+        private val CHINESE_IDS = setOf(ID_NETEASE, ID_KUGOU, ID_QQMUSIC)
+        private val CJK_SCRIPTS = setOf("HAN", "KANA")
+        private val WHITESPACE_REGEX = Regex("""\s+""")
+        private val MOCHY_LINE_REGEX = Regex("""^(\[\d{1,2}:\d{2}\.\d{2,3}\](?:\{[^}]+\})*)(.*)$""")
         private const val HIT_CACHE_TTL_MS = 30L * 60L * 1000L
         private const val MISS_CACHE_TTL_MS = 2L * 60L * 1000L
         private const val SEARCH_CACHE_TTL_MS = 15L * 60L * 1000L
