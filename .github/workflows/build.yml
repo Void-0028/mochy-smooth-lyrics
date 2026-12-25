@@ -1,4 +1,4 @@
-name: Build & Release Mochy Smooth Lyrics Pack
+name: Build & Release Mochy Smooth Lyrics v2
 
 on:
   push:
@@ -29,6 +29,12 @@ jobs:
           java-version: '21'
           distribution: 'temurin'
 
+      - name: Package Crisp Lyrics Look (.zip)
+        run: |
+          cd module/look
+          zip -r "$GITHUB_WORKSPACE/crisp-lyrics-look.zip" manifest.json icon.png
+          ls -lh "$GITHUB_WORKSPACE/crisp-lyrics-look.zip"
+
       - name: Ensure debug keystore exists
         run: |
           mkdir -p ~/.android
@@ -52,7 +58,9 @@ jobs:
       - name: Publish to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.0-${{ github.run_number }}
-          name: Smooth Lyrics v1.0.0-${{ github.run_number }}
-          files: mochy/modules/smooth-lyrics-pack/build/outputs/mochy-smooth-lyrics.mochypck
+          tag_name: v2.0.0-${{ github.run_number }}
+          name: Smooth Lyrics v2.0.0-${{ github.run_number }}
+          files: |
+            mochy/modules/smooth-lyrics-pack/build/outputs/mochy-smooth-lyrics.mochypck
+            crisp-lyrics-look.zip
           generate_release_notes: true
