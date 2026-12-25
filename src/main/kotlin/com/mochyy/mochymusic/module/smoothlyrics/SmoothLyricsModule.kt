@@ -4,6 +4,7 @@ import com.mochyy.mochymusic.module.CatalogTrack
 import com.mochyy.mochymusic.module.FieldKind
 import com.mochyy.mochymusic.module.HttpRequest
 import com.mochyy.mochymusic.module.LyricsModule
+import com.mochyy.mochymusic.module.ModuleFeature
 import com.mochyy.mochymusic.module.ModuleField
 import com.mochyy.mochymusic.module.ModuleFields
 import com.mochyy.mochymusic.module.ModuleHost
@@ -37,6 +38,8 @@ import kotlin.math.abs
  * - Uses only live-verified endpoints + Mochy's persistent host.storage.
  */
 class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields {
+    override val adds: Set<ModuleFeature> = setOf(ModuleFeature.Lyrics)
+
     override val info = ModuleInfo(
         id = "smooth-lyrics",
         name = "Smooth Lyrics (Multi-Source)",
