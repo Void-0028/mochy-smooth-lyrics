@@ -60,8 +60,8 @@ jobs:
       - name: Publish to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v3.5.5-${{ github.run_number }}
-          name: Smooth Lyrics v3.5.5-${{ github.run_number }}
+          tag_name: v3.5.6-${{ github.run_number }}
+          name: Smooth Lyrics v3.5.6-${{ github.run_number }}
           files: |
             mochy/modules/smooth-lyrics-pack/build/outputs/mochy-smooth-lyrics.mochypck
             crisp-lyrics-look.zip
