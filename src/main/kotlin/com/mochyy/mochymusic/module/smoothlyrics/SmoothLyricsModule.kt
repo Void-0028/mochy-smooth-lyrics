@@ -39,15 +39,12 @@ import kotlin.math.abs
 import kotlin.math.roundToLong
 
 /**
- * Smooth Lyrics v3.5.6
+ * Smooth Lyrics v3.5.7
  *
- * Duet & backing-vocal preference in Smooth Auto (Parallel):
- * - Matches Mochy's LyricsHelper.featureScore inside word/line tiers: prefers verified
- *   duet ({agent:...} with 2+ lead voices) and backing-vocal ({bg}) versions over plain
- *   word-synced versions (e.g. picks lrc.red/Unison/BetterLyrics "Word synced · duet" over
- *   a non-duet Word synced hit).
- * - Gives non-duet word-synced hits a brief 600ms grace window so fast duet sources arrive,
- *   and upgrades cached non-duet Smooth Auto entries in 0ms when a duet/bg hit lands.
+ * Line-synced duet upgrade fix:
+ * - Fixed Smooth Auto instant-upgrade gate (previously required tier >= 3, so a cached
+ *   Line synced hit never upgraded to Line synced · duet when Apple Music / lrc.red /
+ *   BetterLyrics finished into rawResultCache).
  */
 class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, ModuleArt {
     override val adds: Set<ModuleFeature> = setOf(ModuleFeature.Lyrics)
@@ -58,7 +55,7 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
         id = "smooth-lyrics",
         name = "Smooth Lyrics (Multi-Source)",
         description = "Parallel auto-picker + 15 individual providers with raw script-consensus guard, keyless single-call romanization, fixed word end times, and instant switch caching.",
-        version = "3.5.6",
+        version = "3.5.7",
         author = "Community",
         sourceUrl = "https://github.com/Void-0028/mochy-smooth-lyrics",
     )
@@ -241,13 +238,14 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
             RaceOutcome(id, tier, cov, duet, bg, rank, text, raw.verified, raw.script)
         }
         val cachedBest = selectBestByScriptAndTier(track, cachedHits)
-        if (cachedBest != null && cachedBest.text != null && cachedBest.tier >= 3 && cachedBest.verified) {
+        if (cachedBest != null && cachedBest.text != null && cachedBest.verified) {
             val isUpgrade = cachedAuto == null ||
                 cachedBest.tier > cachedAuto.tier ||
                 (cachedBest.tier == cachedAuto.tier && cachedBest.featureScore > cachedAuto.featureScore)
-            if (isUpgrade) {
+            if (isUpgrade && (cachedBest.tier >= 3 || (cachedAuto != null && cachedBest.tier >= 2))) {
                 val upgraded = applyRomanizationCached(cachedBest.id, track, cachedBest.text)
-                putRomanizedCache(autoRomKey, upgraded, HIT_CACHE_TTL_MS, tier = cachedBest.tier, featureScore = cachedBest.featureScore)
+                val ttl = if (cachedBest.tier >= 3) HIT_CACHE_TTL_MS else SUBOPTIMAL_AUTO_CACHE_TTL_MS
+                putRomanizedCache(autoRomKey, upgraded, ttl, tier = cachedBest.tier, featureScore = cachedBest.featureScore)
                 return upgraded
             }
         }
