@@ -970,7 +970,7 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
         if (lrcRedSearchCache.size > MAX_SEARCH_CACHE) {
             lrcRedSearchCache.entries.removeIf { now >= it.value.expiresAtMs }
             if (lrcRedSearchCache.size > MAX_SEARCH_CACHE) lrcRedSearchCache.clear()
-            lrcRedLocks.keys.removeIf { it !in lrcRedSearchCache }
+            lrcRedLocks.keys.removeIf { !lrcRedSearchCache.containsKey(it) }
         }
         lrcRedSearchCache[key] = LrcRedSearchCache(hits, now + SEARCH_CACHE_TTL_MS)
         return hits
@@ -1514,7 +1514,7 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
         if (appleCatalogCache.size > MAX_SEARCH_CACHE) {
             appleCatalogCache.entries.removeIf { now >= it.value.expiresAtMs }
             if (appleCatalogCache.size > MAX_SEARCH_CACHE) appleCatalogCache.clear()
-            appleCatalogLocks.keys.removeIf { it !in appleCatalogCache }
+            appleCatalogLocks.keys.removeIf { !appleCatalogCache.containsKey(it) }
         }
         appleCatalogCache[key] = AppleCatalogCache(found, now + if (found.isNotEmpty()) SEARCH_CACHE_TTL_MS else MISS_CACHE_TTL_MS)
         return found
