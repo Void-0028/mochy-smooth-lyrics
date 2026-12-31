@@ -80,14 +80,10 @@ object HybridRomanizer {
     }
 
     fun needsRomanization(text: String): Boolean {
-        var nonLatin = 0
-        var letters = 0
         for (ch in text) {
-            if (!ch.isLetter()) continue
-            letters++
-            if (ch.code > 0x024F) nonLatin++
+            if (ch.isLetter() && ch.code > 0x024F) return true
         }
-        return letters > 0 && nonLatin > 0 && (nonLatin * 5 >= letters)
+        return false
     }
 
     /** Detects the dominant non-Latin script for explicit Google dt=rm sl= and cross-source checks. */
@@ -175,10 +171,13 @@ object HybridRomanizer {
         val onlineMap = HashMap<Int, String>(indicesToConvert.size)
         val langByIndex = HashMap<Int, String>(indicesToConvert.size)
         if (mode == Mode.AUTO) {
+            // Detect song-level Japanese so Kanji-only lines inside JP songs use sl=ja (never sl=zh-CN)
+            val songIsJapanese = detectDominantScript(indicesToConvert.joinToString(" ") { lines[it].text }) == "KANA"
             // Group lines by per-line dominant script so mixed-language songs send exact sl= per group
             val grouped = HashMap<String, MutableList<Int>>()
             for (idx in indicesToConvert) {
-                val sl = googleLangCode(detectDominantScript(lines[idx].text))
+                val detected = detectDominantScript(lines[idx].text)
+                val sl = if (songIsJapanese && (detected == "HAN" || detected == "KANA")) "ja" else googleLangCode(detected)
                 langByIndex[idx] = sl
                 grouped.getOrPut(sl) { mutableListOf() }.add(idx)
             }
@@ -248,7 +247,7 @@ object HybridRomanizer {
                 if (lineCache.size > MAX_LINE_CACHE) lineCache.clear()
                 chunk.forEachIndexed { pos, orig ->
                     val r = parts[pos]
-                    if (r.isNotEmpty()) lineCache["$sl|$orig"] = r
+                    if (r.isNotEmpty() && !needsRomanization(r)) lineCache["$sl|$orig"] = r
                 }
                 return
             }
