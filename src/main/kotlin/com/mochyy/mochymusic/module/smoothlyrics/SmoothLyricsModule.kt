@@ -61,7 +61,7 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
         name = "Smooth Lyrics (Multi-Source)",
         description = "Parallel auto-picker + 22 individual keyless providers with shared Apple ISRC/ID cache, raw script-consensus guard, per-script romanization, and fixed word end times.",
         version = "3.6.0",
-        author = "Community",
+        author = "void",
         sourceUrl = "https://github.com/Void-0028/mochy-smooth-lyrics",
     )
 

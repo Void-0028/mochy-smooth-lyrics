@@ -4,7 +4,7 @@
   "version": "3.6.0",
   "versionCode": 20,
   "description": "Parallel-first Smooth Auto picker + 22 individual keyless providers (incl. LastWave, LRCMux, LrcAPI, Zarz, Paxsenix, BiniLyrics, Kuwo, PetitLyrics), shared Apple ISRC/ID cache, per-script romanization cache, and optional debug logs.",
-  "author": "Community",
+  "author": "void",
   "sourceUrl": "https://github.com/Void-0028/mochy-smooth-lyrics",
   "moduleApiVersion": 4,
   "providers": [
