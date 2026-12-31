@@ -1,8 +1,11 @@
 package com.mochyy.mochymusic.module.smoothlyrics
 
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import java.net.URLEncoder
 import java.text.Normalizer
 import java.util.concurrent.ConcurrentHashMap
@@ -35,12 +38,46 @@ object HybridRomanizer {
     private const val BATCH_DELIMITER = " [[#]] "
     private const val MAX_ENCODED_CHUNK_BYTES = 3200
     private const val MAX_LINE_CACHE = 1500
+    private const val MAX_PERSISTED_LINES = 250
     private val SPLIT_REGEX = Regex("""\s*\[\[\s*#\s*\]\]\s*""")
     private val COMBINING_MARKS_REGEX = Regex("""\p{M}+""")
     private val WHITESPACE_REGEX = Regex("""\s+""")
 
     private val json = Json { ignoreUnknownKeys = true }
     private val lineCache = ConcurrentHashMap<String, String>()
+    @Volatile
+    private var cacheLoaded = false
+    @Volatile
+    private var lastPersistMs = 0L
+
+    fun loadPersistedCache() {
+        if (cacheLoaded) return
+        cacheLoaded = true
+        val raw = SmoothLyricsConfig.romanizedLineCacheJson
+        if (raw.isBlank()) return
+        runCatching {
+            val obj = json.parseToJsonElement(raw).jsonObject
+            for ((k, v) in obj) {
+                val valStr = v.jsonPrimitive.content
+                if (k.isNotBlank() && valStr.isNotBlank()) lineCache[k] = valStr
+            }
+        }
+    }
+
+    private fun persistCacheIfNeeded(force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        if (!force && now - lastPersistMs < 30_000L) return
+        lastPersistMs = now
+        runCatching {
+            val snapshot = lineCache.entries.take(MAX_PERSISTED_LINES)
+            val obj = buildJsonObject {
+                for ((k, v) in snapshot) {
+                    put(k, v)
+                }
+            }
+            SmoothLyricsConfig.romanizedLineCacheJson = obj.toString()
+        }
+    }
 
     fun needsRomanization(text: String): Boolean {
         var nonLatin = 0
@@ -131,22 +168,34 @@ object HybridRomanizer {
         httpGet: (String) -> String?,
     ): RomanizeResult {
         if (mode == Mode.OFF || lines.isEmpty()) return RomanizeResult(lines, usedOfflineFallback = false)
+        loadPersistedCache()
         val indicesToConvert = lines.indices.filter { needsRomanization(lines[it].text) }
         if (indicesToConvert.isEmpty()) return RomanizeResult(lines, usedOfflineFallback = false)
 
         val onlineMap = HashMap<Int, String>(indicesToConvert.size)
+        val langByIndex = HashMap<Int, String>(indicesToConvert.size)
         if (mode == Mode.AUTO) {
-            val allText = indicesToConvert.joinToString(" ") { lines[it].text }
-            val sl = googleLangCode(detectDominantScript(allText))
-
-            val uncached = indicesToConvert.filter { !lineCache.containsKey("$sl|${lines[it].text}") }
-            if (uncached.isNotEmpty()) {
-                val chunks = buildChunks(uncached.map { lines[it].text }, MAX_ENCODED_CHUNK_BYTES)
-                for (chunk in chunks) {
-                    resolveChunkOnline(chunk, sl, httpGet)
+            // Group lines by per-line dominant script so mixed-language songs send exact sl= per group
+            val grouped = HashMap<String, MutableList<Int>>()
+            for (idx in indicesToConvert) {
+                val sl = googleLangCode(detectDominantScript(lines[idx].text))
+                langByIndex[idx] = sl
+                grouped.getOrPut(sl) { mutableListOf() }.add(idx)
+            }
+            var fetchedAny = false
+            for ((sl, idxs) in grouped) {
+                val uncached = idxs.filter { !lineCache.containsKey("$sl|${lines[it].text}") }
+                if (uncached.isNotEmpty()) {
+                    val chunks = buildChunks(uncached.map { lines[it].text }, MAX_ENCODED_CHUNK_BYTES)
+                    for (chunk in chunks) {
+                        resolveChunkOnline(chunk, sl, httpGet)
+                        fetchedAny = true
+                    }
                 }
             }
+            if (fetchedAny) persistCacheIfNeeded(force = false)
             for (idx in indicesToConvert) {
+                val sl = langByIndex[idx] ?: "auto"
                 lineCache["$sl|${lines[idx].text}"]?.let { onlineMap[idx] = it }
             }
         }

@@ -43,6 +43,10 @@ object SmoothLyricsConfig {
         get() = get("preserve_agents", "true").equals("true", ignoreCase = true)
         set(value) = set("preserve_agents", value.toString())
 
+    var debugLogs: Boolean
+        get() = get("debug_logs", "false").equals("true", ignoreCase = true)
+        set(value) = set("debug_logs", value.toString())
+
     var appleMusicMediaUserToken: String
         get() = get("apple_music_media_user_token")
         set(value) = set("apple_music_media_user_token", value)
@@ -59,11 +63,7 @@ object SmoothLyricsConfig {
         get() = get("apple_storefront")
         set(value) = set("apple_storefront", value.lowercase())
 
-    var musixmatchUserToken: String
-        get() = get("musixmatch_user_token")
-        set(value) = set("musixmatch_user_token", value)
-
-    var musixmatchTokenExpiryMs: Long
-        get() = get("musixmatch_token_expiry_ms", "0").toLongOrNull() ?: 0L
-        set(value) = set("musixmatch_token_expiry_ms", value.toString())
+    var romanizedLineCacheJson: String
+        get() = get("rom_line_cache")
+        set(value) = set("rom_line_cache", value)
 }

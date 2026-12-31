@@ -1,9 +1,9 @@
 {
   "packId": "com.mochyy.pack.smooth.lyrics",
   "name": "Smooth Lyrics",
-  "version": "3.5.7",
-  "versionCode": 19,
-  "description": "Parallel-first Smooth Auto picker + 15 individual providers with raw script-consensus dub protection, keyless single-call batched romanization (Google dt=rm), fixed word end times, and instant switch caching.",
+  "version": "3.6.0",
+  "versionCode": 20,
+  "description": "Parallel-first Smooth Auto picker + 22 individual keyless providers (incl. LastWave, LRCMux, LrcAPI, Zarz, Paxsenix, BiniLyrics, Kuwo, PetitLyrics), shared Apple ISRC/ID cache, per-script romanization cache, and optional debug logs.",
   "author": "Community",
   "sourceUrl": "https://github.com/Void-0028/mochy-smooth-lyrics",
   "moduleApiVersion": 4,
@@ -11,8 +11,8 @@
     {
       "id": "smooth-lyrics",
       "name": "Smooth Lyrics",
-      "displayName": "Smooth Lyrics (Parallel + 15)",
-      "description": "Parallel auto-picker + 15 individual providers (Apple Music, lrc.red, Deezer, AMLL, BetterLyrics, LyricsPlus, Unison, NetEase, KuGou, QQ, LrcLib, Genius, lyrics.ovh) with instant switch caching and fixed word end times.",
+      "displayName": "Smooth Lyrics (Parallel + 22)",
+      "description": "Parallel auto-picker + 22 individual keyless providers (Apple Music, lrc.red, Zarz, Paxsenix, BiniLyrics, LastWave, LRCMux, Unison, LyricsPlus, BetterLyrics, AMLL, Deezer, NetEase, KuGou, QQ, Kuwo, LrcAPI, PetitLyrics, SimpMusic, LrcLib, Genius, lyrics.ovh).",
       "entryClass": "com.mochyy.mochymusic.module.smoothlyrics.SmoothLyricsModule",
       "capabilities": ["lyrics"],
       "defaultPriority": 95,
@@ -52,6 +52,13 @@
           "kind": "Toggle",
           "defaultValue": "true",
           "description": "Keeps {agent:v1}/{agent:v2} and {bg} tags for duet alignment."
+        },
+        {
+          "id": "debug_logs",
+          "label": "Debug Logs (host.log)",
+          "kind": "Toggle",
+          "defaultValue": "false",
+          "description": "Logs per-provider HTTP codes and failure reasons to Mochy's module log."
         },
         {
           "id": "apple_music_media_user_token",

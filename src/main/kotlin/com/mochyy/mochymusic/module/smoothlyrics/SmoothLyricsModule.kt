@@ -39,12 +39,17 @@ import kotlin.math.abs
 import kotlin.math.roundToLong
 
 /**
- * Smooth Lyrics v3.5.7
+ * Smooth Lyrics v3.6.0
  *
- * Line-synced duet upgrade fix:
- * - Fixed Smooth Auto instant-upgrade gate (previously required tier >= 3, so a cached
- *   Line synced hit never upgraded to Line synced · duet when Apple Music / lrc.red /
- *   BetterLyrics finished into rawResultCache).
+ * Major provider & quality release:
+ * - Added 8 live-verified keyless providers: LastWave (clashgram.org), LRCMux (api.lrcmux.dev),
+ *   LrcAPI (api.lrc.cx), Zarz (api.zarz.moe), Paxsenix (lyrics.paxsenix.org), BiniLyrics direct
+ *   ISRC storage (lyrics-storage.binimum.org), Kuwo (www.kuwo.cn), and PetitLyrics (petitlyrics.com).
+ * - Removed Musixmatch (honeypot token) while keeping SimpMusic for non-India users.
+ * - Shared public Apple Music catalog ID/ISRC cache across Apple Direct, Deezer, Zarz, Paxsenix,
+ *   and BiniLyrics Storage.
+ * - Completeness tie-breaker in Smooth Auto, anime bracket title cleaning, per-script-group
+ *   romanization with persisted line cache, and optional debug_logs toggle (off by default).
  */
 class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, ModuleArt {
     override val adds: Set<ModuleFeature> = setOf(ModuleFeature.Lyrics)
@@ -54,8 +59,8 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
     override val info = ModuleInfo(
         id = "smooth-lyrics",
         name = "Smooth Lyrics (Multi-Source)",
-        description = "Parallel auto-picker + 15 individual providers with raw script-consensus guard, keyless single-call romanization, fixed word end times, and instant switch caching.",
-        version = "3.5.7",
+        description = "Parallel auto-picker + 22 individual keyless providers with shared Apple ISRC/ID cache, raw script-consensus guard, per-script romanization, and fixed word end times.",
+        version = "3.6.0",
         author = "Community",
         sourceUrl = "https://github.com/Void-0028/mochy-smooth-lyrics",
     )
@@ -64,15 +69,22 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
         LyricsProviderDescriptor(ID_AUTO_PARALLEL, "Smooth Auto (Parallel)", 5, projectName = "Smooth Lyrics", websiteUrl = "https://github.com/Void-0028/mochy-smooth-lyrics"),
         LyricsProviderDescriptor(ID_APPLE_DIRECT, "Apple Music Direct (Fixed)", 10, projectName = "Apple Music", websiteUrl = "https://music.apple.com"),
         LyricsProviderDescriptor(ID_LRCRED, "lrc.red (Fixed)", 15, projectName = "lrc.red", websiteUrl = "https://lrc.red"),
+        LyricsProviderDescriptor(ID_ZARZ, "Zarz Apple Proxy (Fixed)", 17, projectName = "Zarz / Mornye API", websiteUrl = "https://api.zarz.moe"),
+        LyricsProviderDescriptor(ID_PAXSENIX, "Paxsenix Apple Proxy (Fixed)", 18, projectName = "Paxsenix Lyrically", websiteUrl = "https://lyrics.paxsenix.org"),
+        LyricsProviderDescriptor(ID_BINIMUM_STORAGE, "BiniLyrics Storage (Fixed)", 19, projectName = "BiniLyrics", websiteUrl = "https://lyrics-storage.binimum.org"),
         LyricsProviderDescriptor(ID_UNISON, "Unison (Fixed)", 20, projectName = "Unison by BetterLyrics", websiteUrl = "https://unison.betterlyrics.org"),
+        LyricsProviderDescriptor(ID_LASTWAVE, "LastWave (Fixed)", 25, projectName = "LastWave Lyrics API", websiteUrl = "https://clashgram.org"),
         LyricsProviderDescriptor(ID_LYRICSPLUS, "LyricsPlus / YouLyPlus (Fixed)", 30, projectName = "LyricsPlus", websiteUrl = "https://github.com/ibratabian17/LyricsPlus"),
+        LyricsProviderDescriptor(ID_LRCMUX, "LRCMux (Fixed)", 35, projectName = "LRCMux", websiteUrl = "https://github.com/f1nniboy/lrcmux"),
         LyricsProviderDescriptor(ID_BETTERLYRICS, "BetterLyrics TTML (Fixed)", 40, projectName = "BetterLyrics", websiteUrl = "https://better-lyrics.boidu.dev"),
         LyricsProviderDescriptor(ID_AMLL_TTML, "AMLL TTML DB (Fixed)", 42, projectName = "AMLL TTML DB", websiteUrl = "https://github.com/Steve-xmh/amll-ttml-db"),
         LyricsProviderDescriptor(ID_DEEZER, "Deezer (Fixed)", 45, projectName = "Deezer", websiteUrl = "https://www.deezer.com"),
         LyricsProviderDescriptor(ID_NETEASE, "NetEase YRC (Fixed)", 50, projectName = "NetEase Cloud Music", websiteUrl = "https://music.163.com"),
         LyricsProviderDescriptor(ID_KUGOU, "KuGou KRC (Fixed)", 60, projectName = "KuGou", websiteUrl = "https://www.kugou.com"),
         LyricsProviderDescriptor(ID_QQMUSIC, "QQ Music (Fixed)", 70, projectName = "QQ Music", websiteUrl = "https://y.qq.com"),
-        LyricsProviderDescriptor(ID_MUSIXMATCH, "Musixmatch (Fixed)", 80, projectName = "Musixmatch", websiteUrl = "https://www.musixmatch.com"),
+        LyricsProviderDescriptor(ID_KUWO, "Kuwo (Fixed)", 75, projectName = "Kuwo Music", websiteUrl = "https://www.kuwo.cn"),
+        LyricsProviderDescriptor(ID_LRCAPI, "LrcAPI / lrc.cx (Fixed)", 78, projectName = "HisAtri LrcApi", websiteUrl = "https://github.com/HisAtri/LrcApi"),
+        LyricsProviderDescriptor(ID_PETITLYRICS, "PetitLyrics (Fixed)", 82, projectName = "PetitLyrics", websiteUrl = "https://petitlyrics.com"),
         LyricsProviderDescriptor(ID_SIMPMUSIC, "SimpMusic (Fixed)", 90, projectName = "SimpMusic", websiteUrl = "https://github.com/maxrave-dev/SimpMusic"),
         LyricsProviderDescriptor(ID_LRCLIB, "LrcLib (Fixed)", 100, projectName = "LRCLIB", websiteUrl = "https://lrclib.net"),
         LyricsProviderDescriptor(ID_GENIUS, "Genius Plain (Fixed)", 110, isLastResort = true, projectName = "Genius", websiteUrl = "https://genius.com"),
@@ -113,6 +125,13 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
             description = "Keeps {agent:v1}/{agent:v2} and {bg} tags for duet alignment.",
         ),
         ModuleField(
+            id = "debug_logs",
+            label = "Debug Logs (host.log)",
+            kind = FieldKind.Toggle,
+            default = "false",
+            description = "Logs per-provider HTTP codes and failure reasons to Mochy's module log.",
+        ),
+        ModuleField(
             id = "apple_music_media_user_token",
             label = "Apple Music Media-User-Token",
             kind = FieldKind.Text,
@@ -132,6 +151,8 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
     private data class RomanizedEntry(val value: String?, val expiresAtMs: Long, val tier: Int = 0, val featureScore: Int = 0)
     private data class LrcRedHit(val isrc: String, val title: String, val artist: String, val album: String?, val durationMs: Long?)
     private data class LrcRedSearchCache(val hits: List<LrcRedHit>, val expiresAtMs: Long)
+    private data class AppleCatalogHit(val id: String, val isrc: String?)
+    private data class AppleCatalogCache(val hits: List<AppleCatalogHit>, val expiresAtMs: Long)
     private data class AmllEntry(val file: String, val title: String, val artist: String, val album: String?)
     private data class RaceOutcome(
         val id: String,
@@ -139,6 +160,7 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
         val wordCoveragePct: Int,
         val hasDuet: Boolean,
         val hasBackground: Boolean,
+        val lineCount: Int,
         val rank: Int,
         val text: String?,
         val verified: Boolean,
@@ -151,6 +173,7 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
     private val rawResultCache = ConcurrentHashMap<String, RawEntry>()
     private val romanizedCache = ConcurrentHashMap<String, RomanizedEntry>()
     private val lrcRedSearchCache = ConcurrentHashMap<String, LrcRedSearchCache>()
+    private val appleCatalogCache = ConcurrentHashMap<String, AppleCatalogCache>()
     private val prefetchedSongs = ConcurrentHashMap<String, Long>()
     private val prefetchScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -162,8 +185,6 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
     private var deezerJwt: String? = null
     @Volatile
     private var deezerJwtExpiryMs: Long = 0L
-    @Volatile
-    private var mxmBlockedUntilMs: Long = 0L
     @Volatile
     private var simpMusicBlockedUntilMs: Long = 0L
 
@@ -179,6 +200,7 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
         values["timing_mode"]?.let { SmoothLyricsConfig.timingMode = it }
         values["romanize_mode"]?.let { SmoothLyricsConfig.romanizeMode = it }
         values["preserve_agents"]?.let { SmoothLyricsConfig.preserveAgents = it.equals("true", ignoreCase = true) }
+        values["debug_logs"]?.let { SmoothLyricsConfig.debugLogs = it.equals("true", ignoreCase = true) }
         values["apple_music_media_user_token"]?.let {
             SmoothLyricsConfig.appleMusicMediaUserToken = normalizeCookieToken(it)
             SmoothLyricsConfig.appleStorefront = ""
@@ -186,8 +208,8 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
         values["apple_music_dev_token"]?.let { SmoothLyricsConfig.appleMusicDevTokenOverride = it.trim() }
         rawResultCache.clear()
         romanizedCache.clear()
+        appleCatalogCache.clear()
         prefetchedSongs.clear()
-        mxmBlockedUntilMs = 0L
         simpMusicBlockedUntilMs = 0L
     }
 
@@ -235,7 +257,8 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
             val cov = if (tier == 3) wordCoveragePercent(text) else 0
             val duet = hasDistinctVoices(text)
             val bg = text.contains("{bg}")
-            RaceOutcome(id, tier, cov, duet, bg, rank, text, raw.verified, raw.script)
+            val linesCount = countLyricLines(text)
+            RaceOutcome(id, tier, cov, duet, bg, linesCount, rank, text, raw.verified, raw.script)
         }
         val cachedBest = selectBestByScriptAndTier(track, cachedHits)
         if (cachedBest != null && cachedBest.text != null && cachedBest.verified) {
@@ -268,7 +291,8 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
                 val cov = if (res != null && tier == 3) wordCoveragePercent(res) else 0
                 val duet = res != null && hasDistinctVoices(res)
                 val bg = res != null && res.contains("{bg}")
-                channel.trySend(RaceOutcome(id, tier, cov, duet, bg, rank, res, entry?.verified ?: false, entry?.script ?: "UNKNOWN"))
+                val linesCount = if (res != null) countLyricLines(res) else 0
+                channel.trySend(RaceOutcome(id, tier, cov, duet, bg, linesCount, rank, res, entry?.verified ?: false, entry?.script ?: "UNKNOWN"))
             }
         }
 
@@ -374,6 +398,7 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
                 .thenBy { if (it.tier == 3 && it.wordCoveragePct >= 80) 1 else 0 }
                 .thenBy { if (it.hasDuet) 1 else 0 }
                 .thenBy { if (it.hasBackground) 1 else 0 }
+                .thenBy { it.lineCount.coerceAtLeast(0) / 10 }
                 .thenByDescending { it.rank },
         )
     }
@@ -440,8 +465,24 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
             ID_LRCRED -> fetchLrcRedTtml(cleanTrack, track.takeIf { hasDifferentClean })?.let {
                 formatTtml(it, mode, offRom, preserveAgents)
             } to true
+            ID_ZARZ -> fetchAppleProxy("https://api.zarz.moe/apple-music/lyrics", cleanTrack, track)?.let {
+                formatAny(it, mode, offRom, preserveAgents)
+            } to true
+            ID_PAXSENIX -> fetchAppleProxy("https://lyrics.paxsenix.org/apple-music/lyrics", cleanTrack, track)?.let {
+                formatAny(it, mode, offRom, preserveAgents)
+            } to true
+            ID_BINIMUM_STORAGE -> fetchBiniLyricsStorage(cleanTrack, track)?.let {
+                formatTtml(it, mode, offRom, preserveAgents)
+            } to true
             ID_UNISON -> fetchUnison(track)?.let { (credit, raw) ->
                 formatAny(raw, mode, offRom, preserveAgents, listOfNotNull(credit))
+            } to true
+            ID_LASTWAVE -> fetchLastWave(cleanTrack, track)?.let { (lines, raw) ->
+                when {
+                    lines.isNotEmpty() -> emitLines(lines, mode, offRom, preserveAgents)
+                    !raw.isNullOrBlank() -> formatAny(raw, mode, offRom, preserveAgents)
+                    else -> null
+                }
             } to true
             ID_LYRICSPLUS -> {
                 val res = fetchLyricsPlus(cleanTrack)
@@ -449,6 +490,9 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
                 if (res != null) emitLines(res.first, mode, offRom, preserveAgents) to res.second
                 else null to false
             }
+            ID_LRCMUX -> fetchLrcMux(cleanTrack, track)?.let { lines ->
+                emitLines(lines, mode, offRom, preserveAgents)
+            } to true
             ID_BETTERLYRICS -> fetchBetterLyricsTtml(cleanTrack)?.let { formatTtml(it, mode, offRom, preserveAgents) } to true
             ID_AMLL_TTML -> fetchAmllTtml(cleanTrack)?.let { formatTtml(it, mode, offRom, preserveAgents) } to true
             ID_DEEZER -> fetchDeezer(cleanTrack, track)?.let { (lines, raw) ->
@@ -476,7 +520,11 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
                     else -> null
                 }
             } to true
-            ID_MUSIXMATCH -> fetchMusixmatch(cleanTrack)?.let { formatAny(it, mode, offRom, preserveAgents) } to true
+            ID_KUWO -> fetchKuwo(cleanTrack)?.let { lines ->
+                emitLines(lines, mode, offRom, preserveAgents)
+            } to true
+            ID_LRCAPI -> fetchLrcApi(cleanTrack)?.let { formatAny(it, mode, offRom, preserveAgents) } to true
+            ID_PETITLYRICS -> fetchPetitLyrics(cleanTrack) to true
             ID_SIMPMUSIC -> fetchSimpMusic(track)?.let { formatAny(it, mode, offRom, preserveAgents) } to true
             ID_LRCLIB -> {
                 val lrc = fetchLrcLib(cleanTrack)
@@ -487,6 +535,7 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
             ID_LYRICS_OVH -> fetchLyricsOvhPlain(cleanTrack) to true
             else -> null to false
         }
+        debugLog("$providerId '${track.title}': ${if (result != null) "HIT (${result.length}c, verified=$verified)" else "MISS"}")
 
         val script = if (!result.isNullOrBlank()) HybridRomanizer.detectDominantScript(stripMarkupForScript(result)) else "UNKNOWN"
         val ttl = if (result != null) HIT_CACHE_TTL_MS else MISS_CACHE_TTL_MS
@@ -611,6 +660,11 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
         if (syncedLines == 0) return 0
         return ((multiWordLines * 100) / syncedLines).coerceIn(0, 100)
     }
+
+    private fun countLyricLines(text: String): Int =
+        text.lines().asSequence()
+            .map { it.trim() }
+            .count { it.isNotEmpty() && !isPipeWordLine(it) && !it.startsWith("[unison:", ignoreCase = true) }
 
     private fun buildRawCacheKey(providerId: String, track: TrackQuery): String {
         val artistKey = track.artists.firstOrNull().orEmpty().trim().lowercase()
@@ -1330,8 +1384,14 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
         }.getOrNull()
     }
 
-    /** Resolves up to 2 verified ISRCs from Apple Music's public catalog using the auto-fetched JWT. */
-    private fun lookupPublicAppleIsrcs(track: TrackQuery): List<String> {
+    /** Shared public Apple Music catalog lookup (cached 15m) returning verified (id, isrc) hits. */
+    private fun lookupPublicAppleCatalog(track: TrackQuery): List<AppleCatalogHit> {
+        val key = "${track.title.lowercase()}|${allArtists(track).joinToString(",").lowercase()}|${track.durationMs?.div(1000L) ?: 0L}"
+        val now = System.currentTimeMillis()
+        appleCatalogCache[key]?.let { cached ->
+            if (now < cached.expiresAtMs) return cached.hits
+            appleCatalogCache.remove(key)
+        }
         val devToken = getAppleDevToken() ?: return emptyList()
         val headers = APPLE_WEB_HEADERS + mapOf(
             "Authorization" to "Bearer $devToken",
@@ -1339,6 +1399,7 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
         )
         val sf = SmoothLyricsConfig.appleStorefront.takeIf { it.length == 2 } ?: "in"
         val storefronts = listOf(sf, "us").distinct()
+        var found: List<AppleCatalogHit> = emptyList()
         for (store in storefronts) {
             for (artist in allArtists(track).take(2).ifEmpty { listOf("") }) {
                 val term = enc20(listOfNotNull(track.title, artist.takeIf { it.isNotBlank() }).joinToString(" "))
@@ -1354,25 +1415,232 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
                         val obj = el.jsonObject
                         val id = obj["id"]?.jsonPrimitive?.content ?: return@mapNotNull null
                         val attrs = obj["attributes"]?.jsonObject ?: return@mapNotNull null
-                        val isrc = attrs["isrc"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
                         CatalogTrack(
                             id = id,
                             title = attrs["name"]?.jsonPrimitive?.content.orEmpty(),
                             artist = attrs["artistName"]?.jsonPrimitive?.content.orEmpty(),
                             album = attrs["albumName"]?.jsonPrimitive?.content,
                             durationMs = attrs["durationInMillis"]?.jsonPrimitive?.content?.toLongOrNull(),
-                            isrc = isrc,
+                            isrc = attrs["isrc"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() },
                         )
                     }
                 }.getOrDefault(emptyList())
                 val matched = rankedTracks(track, cands, minScore = 0.68f)
-                    .mapNotNull { it.isrc }
-                    .distinct()
+                    .map { AppleCatalogHit(it.id, it.isrc) }
+                    .distinctBy { it.id }
                     .take(2)
-                if (matched.isNotEmpty()) return matched
+                if (matched.isNotEmpty()) {
+                    found = matched
+                    break
+                }
+            }
+            if (found.isNotEmpty()) break
+        }
+        if (appleCatalogCache.size > MAX_SEARCH_CACHE) {
+            appleCatalogCache.entries.removeIf { now >= it.value.expiresAtMs }
+            if (appleCatalogCache.size > MAX_SEARCH_CACHE) appleCatalogCache.clear()
+        }
+        appleCatalogCache[key] = AppleCatalogCache(found, now + if (found.isNotEmpty()) SEARCH_CACHE_TTL_MS else MISS_CACHE_TTL_MS)
+        return found
+    }
+
+    /** Resolves up to 2 verified ISRCs from the shared public Apple Music catalog cache. */
+    private fun lookupPublicAppleIsrcs(track: TrackQuery): List<String> =
+        lookupPublicAppleCatalog(track).mapNotNull { it.isrc }.distinct().take(2)
+
+    /** Keyless Apple Music proxy fetcher shared by Zarz (api.zarz.moe) and Paxsenix (lyrics.paxsenix.org). */
+    private fun fetchAppleProxy(baseUrl: String, cleanTrack: TrackQuery, rawTrack: TrackQuery): String? {
+        val ids = lookupPublicAppleCatalog(cleanTrack).map { it.id }
+            .ifEmpty { if (cleanTrack.title != rawTrack.title) lookupPublicAppleCatalog(rawTrack).map { it.id } else emptyList() }
+        for (id in ids) {
+            val res = httpGetWithCode("$baseUrl?id=${enc(id)}") ?: continue
+            if (res.first != 200 || res.second == null) {
+                debugLog("$baseUrl?id=$id HTTP ${res.first}")
+                continue
+            }
+            val body = res.second!!
+            val extracted = runCatching {
+                val root = json.parseToJsonElement(body).jsonObject
+                root["ttmlContent"]?.jsonPrimitive?.content?.takeIf { it.contains("<p", ignoreCase = true) }
+                    ?: root["elrcMultiPerson"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
+                    ?: root["elrc"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
+                    ?: root["lrc"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
+            }.getOrNull()
+            if (extracted != null) return extracted
+        }
+        return null
+    }
+
+    /** Direct ISRC-keyed Apple TTML storage at lyrics-storage.binimum.org. */
+    private fun fetchBiniLyricsStorage(cleanTrack: TrackQuery, rawTrack: TrackQuery): String? {
+        val isrcs = buildList {
+            rawTrack.isrc?.takeIf { it.isNotBlank() }?.let(::add)
+            matchedLrcRedHits(cleanTrack).map { it.isrc }.forEach(::add)
+            lookupPublicAppleIsrcs(cleanTrack).forEach(::add)
+        }.distinct().take(3)
+        for (isrc in isrcs) {
+            val res = httpGetWithCode("https://lyrics-storage.binimum.org/${enc(isrc)}.ttml") ?: continue
+            if (res.first == 200 && res.second?.contains("<p", ignoreCase = true) == true) {
+                return res.second
             }
         }
-        return emptyList()
+        return null
+    }
+
+    /** LastWave Lyrics API (clashgram.org): keyless word-synced & line-synced JSON. */
+    private fun fetchLastWave(cleanTrack: TrackQuery, rawTrack: TrackQuery): Pair<List<LyricsTimingFixer.LyricLine>, String?>? {
+        val durSec = rawTrack.durationMs?.div(1000L)?.toInt() ?: 0
+        for (artist in allArtists(cleanTrack).take(2).ifEmpty { listOf("") }) {
+            val params = buildString {
+                append("title=").append(enc(cleanTrack.title))
+                if (artist.isNotEmpty()) append("&artist=").append(enc(artist))
+                if (durSec > 0) append("&duration=").append(durSec)
+            }
+            val res = httpGetWithCode("https://clashgram.org/v1/lyrics?$params") ?: continue
+            if (res.first != 200 || res.second == null) continue
+            val parsed = runCatching {
+                val root = json.parseToJsonElement(res.second!!).jsonObject
+                val rTitle = root["title"]?.jsonPrimitive?.content.orEmpty()
+                val rArtist = root["artist"]?.jsonPrimitive?.content.orEmpty()
+                val rDurMs = root["durationMs"]?.jsonPrimitive?.content?.toLongOrNull()
+                if (rTitle.isNotBlank() && rArtist.isNotBlank()) {
+                    val cand = CatalogTrack(
+                        id = "lw",
+                        title = rTitle,
+                        artist = rArtist,
+                        album = root["album"]?.jsonPrimitive?.content,
+                        durationMs = rDurMs,
+                        isrc = root["isrc"]?.jsonPrimitive?.content,
+                    )
+                    if (scoreTrack(rawTrack, cand) < 0.62f) return@runCatching null
+                }
+                val rawLines = root["lines"]?.jsonArray ?: return@runCatching null
+                val out = mutableListOf<LyricsTimingFixer.LyricLine>()
+                for (el in rawLines) {
+                    val obj = el.jsonObject
+                    val startMs = obj["start"]?.jsonPrimitive?.content?.toDoubleOrNull() ?: continue
+                    val endMs = obj["end"]?.jsonPrimitive?.content?.toDoubleOrNull() ?: (startMs + 2000.0)
+                    val isBg = obj["isBg"]?.jsonPrimitive?.content?.equals("true", ignoreCase = true) == true
+                    val lineText = LyricsTimingFixer.normalizeSpaces(obj["text"]?.jsonPrimitive?.content.orEmpty())
+                    if (lineText.isEmpty()) continue
+                    val wordsArr = obj["words"]?.jsonArray
+                    val words = if (wordsArr != null && wordsArr.isNotEmpty()) {
+                        val rawWords = wordsArr.mapNotNull { wEl ->
+                            val wo = wEl.jsonObject
+                            val wt = LyricsTimingFixer.normalizeSpaces(wo["text"]?.jsonPrimitive?.content.orEmpty())
+                            val ws = wo["start"]?.jsonPrimitive?.content?.toDoubleOrNull() ?: return@mapNotNull null
+                            if (wt.isEmpty()) null else wt to ws
+                        }
+                        rawWords.mapIndexed { idx, (wt, ws) ->
+                            val nextMs = rawWords.getOrNull(idx + 1)?.second ?: maxOf(ws + 150.0, endMs)
+                            val s = ws / 1000.0
+                            val e = maxOf(s + 0.02, nextMs / 1000.0)
+                            LyricsTimingFixer.Word(wt, s, e)
+                        }
+                    } else {
+                        emptyList()
+                    }
+                    out.add(LyricsTimingFixer.LyricLine(startMs / 1000.0, lineText, words, isBg = isBg))
+                }
+                out.takeIf { it.isNotEmpty() }?.let { it to null }
+            }.getOrNull()
+            if (parsed != null) return parsed
+        }
+        return null
+    }
+
+    /** LRCMux (api.lrcmux.dev): keyless KPOE v2 compat reusing parseLyricsPlusJson(). */
+    private fun fetchLrcMux(cleanTrack: TrackQuery, rawTrack: TrackQuery): List<LyricsTimingFixer.LyricLine>? {
+        val durSec = rawTrack.durationMs?.div(1000L)?.toInt() ?: 0
+        for (artist in allArtists(cleanTrack).take(2).ifEmpty { listOf("") }) {
+            val params = buildString {
+                append("title=").append(enc(cleanTrack.title))
+                if (artist.isNotEmpty()) append("&artist=").append(enc(artist))
+                if (durSec > 0) append("&duration=").append(durSec)
+            }
+            val body = httpGet("https://api.lrcmux.dev/compat/kpoe/v2/lyrics/get?$params") ?: continue
+            val lines = runCatching {
+                LyricsConverter.parseLyricsPlusJson(body).second.takeIf { it.isNotEmpty() }
+            }.getOrNull()
+            if (lines != null) return lines
+        }
+        return null
+    }
+
+    /** Kuwo Music: search.kuwo.cn + www.kuwo.cn/openapi/v1/www/lyric/getlyric (line-synced). */
+    private fun fetchKuwo(track: TrackQuery): List<LyricsTimingFixer.LyricLine>? {
+        val kwHeaders = mapOf("Referer" to "https://www.kuwo.cn/")
+        val collected = LinkedHashMap<String, CatalogTrack>()
+        for (artist in allArtists(track).take(2).ifEmpty { listOf("") }) {
+            val q = enc("${track.title} $artist".trim())
+            val searchUrl = "https://search.kuwo.cn/r.s?client=kt&all=$q&pn=0&rn=5&uid=794762570&ver=kwplayer_ar_9.2.2.1&vipver=1&show_copyright_off=1&newver=1&ft=music&cluster=0&strategy=2012&encoding=utf8&rformat=json&vermerge=1&mobi=1&issubtitle=1"
+            val body = httpGet(searchUrl, kwHeaders) ?: continue
+            runCatching {
+                val arr = json.parseToJsonElement(body).jsonObject["abslist"]?.jsonArray ?: return@runCatching
+                for (el in arr) {
+                    val obj = el.jsonObject
+                    val rid = obj["MUSICRID"]?.jsonPrimitive?.content?.removePrefix("MUSIC_")?.takeIf { it.isNotBlank() } ?: continue
+                    val name = decodeHtmlEntities(obj["SONGNAME"]?.jsonPrimitive?.content.orEmpty())
+                    val art = decodeHtmlEntities(obj["ARTIST"]?.jsonPrimitive?.content.orEmpty().replace("&", ", "))
+                    val album = decodeHtmlEntities(obj["ALBUM"]?.jsonPrimitive?.content.orEmpty()).takeIf { it.isNotBlank() }
+                    val durMs = obj["DURATION"]?.jsonPrimitive?.content?.toLongOrNull()?.times(1000L)
+                    collected.putIfAbsent(rid, CatalogTrack(rid, name, art, album, durMs))
+                }
+            }
+            if (rankedTracks(track, collected.values.toList(), minScore = 0.72f).isNotEmpty()) break
+        }
+        val matched = bestTrack(track, collected.values.toList(), minScore = 0.68f) ?: return null
+        val resp = httpGet("https://www.kuwo.cn/openapi/v1/www/lyric/getlyric?musicId=${enc(matched.id)}", kwHeaders) ?: return null
+        return runCatching {
+            val arr = json.parseToJsonElement(resp).jsonObject["data"]?.jsonObject
+                ?.get("lrclist")?.jsonArray ?: return@runCatching null
+            val out = arr.mapIndexedNotNull { idx, el ->
+                val obj = el.jsonObject
+                val t = obj["time"]?.jsonPrimitive?.content?.toDoubleOrNull() ?: return@mapIndexedNotNull null
+                val text = decodeHtmlEntities(obj["lineLyric"]?.jsonPrimitive?.content.orEmpty()).trim()
+                if (text.isEmpty() || QQ_CREDIT_REGEX.containsMatchIn(text)) return@mapIndexedNotNull null
+                if (idx == 0 && t < 1.5 && text.contains(" - ") && text.contains(track.title, ignoreCase = true)) return@mapIndexedNotNull null
+                LyricsTimingFixer.LyricLine(t, text)
+            }
+            out.takeIf { it.size >= 3 }
+        }.getOrNull()
+    }
+
+    /** HisAtri LrcApi (api.lrc.cx): keyless raw synced .lrc (strong across EN/JA/TA/ZH). */
+    private fun fetchLrcApi(track: TrackQuery): String? {
+        for (artist in allArtists(track).take(2).ifEmpty { listOf("") }) {
+            val params = buildString {
+                append("title=").append(enc(track.title))
+                if (artist.isNotEmpty()) append("&artist=").append(enc(artist))
+                if (!track.album.isNullOrBlank()) append("&album=").append(enc(track.album!!))
+            }
+            val body = httpGet("https://api.lrc.cx/lyrics?$params") ?: continue
+            val cleaned = cleanQqLyrics(body) ?: continue
+            if (cleaned.lines().count { SYNCED_LINE_START_REGEX.containsMatchIn(it.trim()) } >= 3) {
+                return cleaned
+            }
+        }
+        return null
+    }
+
+    /** PetitLyrics (petitlyrics.com): Japanese / anime lyrics via HTML canvas fallback. */
+    private fun fetchPetitLyrics(track: TrackQuery): String? {
+        val artist = primaryArtist(track)
+        val params = buildString {
+            append("title=").append(enc(track.title))
+            if (artist.isNotEmpty()) append("&artist=").append(enc(artist))
+        }
+        val searchHtml = httpGet("https://petitlyrics.com/search_lyrics?$params") ?: return null
+        val id = PETIT_ID_REGEX.find(searchHtml)?.groupValues?.get(1) ?: return null
+        val pageHtml = httpGet("https://petitlyrics.com/lyrics/$id") ?: return null
+        val canvasBody = PETIT_CANVAS_REGEX.find(pageHtml)?.groupValues?.get(1) ?: return null
+        return decodeHtmlEntities(canvasBody)
+            .replace("\r\n", "\n")
+            .lines()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .joinToString("\n")
+            .takeIf { it.lines().size >= 3 }
     }
 
     private fun resolveDeezerIdByIsrc(isrc: String, track: TrackQuery): String? {
@@ -1639,79 +1907,6 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
             }
         }
         return lrcFallback?.let { emptyList<LyricsTimingFixer.LyricLine>() to it }
-    }
-
-    private fun fetchMusixmatch(track: TrackQuery): String? {
-        val token = getOrRefreshMusixmatchToken() ?: return null
-        val artist = primaryArtist(track)
-        val durSec = track.durationMs?.div(1000L)?.toInt() ?: 0
-        val params = buildString {
-            append("app_id=web-desktop-app-v1.0&usertoken=").append(enc(token))
-            append("&q_track=").append(enc(track.title))
-            if (artist.isNotEmpty()) append("&q_artist=").append(enc(artist))
-            if (durSec > 0) append("&q_duration=").append(durSec)
-            append("&subtitle_format=lrc&format=json")
-        }
-        val headers = mapOf("Cookie" to "x-mxm-user-id=")
-        val body = httpGet("https://apic-desktop.musixmatch.com/ws/1.1/macro.subtitles.get?$params", headers) ?: return null
-        return runCatching {
-            val calls = json.parseToJsonElement(body).jsonObject["message"]?.jsonObject
-                ?.get("body")?.jsonObject?.get("macro_calls")?.jsonObject ?: return@runCatching null
-            val matchedTrack = calls["matcher.track.get"]?.jsonObject?.get("message")?.jsonObject
-                ?.get("body")?.jsonObject?.get("track")?.jsonObject ?: return@runCatching null
-            val cand = CatalogTrack(
-                id = matchedTrack["track_id"]?.jsonPrimitive?.content.orEmpty(),
-                title = matchedTrack["track_name"]?.jsonPrimitive?.content.orEmpty(),
-                artist = matchedTrack["artist_name"]?.jsonPrimitive?.content.orEmpty(),
-                album = matchedTrack["album_name"]?.jsonPrimitive?.content,
-                durationMs = matchedTrack["track_length"]?.jsonPrimitive?.content?.toLongOrNull()?.times(1000L),
-            )
-            if (cand.title.isBlank() || scoreTrack(track, cand) < 0.68f) return@runCatching null
-
-            val subList = calls["track.subtitles.get"]?.jsonObject?.get("message")?.jsonObject
-                ?.get("body")?.jsonObject?.get("subtitle_list")?.jsonArray
-            val synced = subList?.firstOrNull()?.jsonObject?.get("subtitle")?.jsonObject
-                ?.get("subtitle_body")?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
-            if (synced != null) return@runCatching synced
-
-            calls["track.lyrics.get"]?.jsonObject?.get("message")?.jsonObject
-                ?.get("body")?.jsonObject?.get("lyrics")?.jsonObject
-                ?.get("lyrics_body")?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
-                ?.substringBefore("*******")
-                ?.trim()
-                ?.takeIf { it.isNotBlank() }
-        }.getOrNull()
-    }
-
-    private fun getOrRefreshMusixmatchToken(): String? {
-        val now = System.currentTimeMillis()
-        if (now < mxmBlockedUntilMs) return null
-        val cached = SmoothLyricsConfig.musixmatchUserToken
-        if (isValidMxmToken(cached) && now < SmoothLyricsConfig.musixmatchTokenExpiryMs) return cached
-        val resp = httpGet(
-            "https://apic-desktop.musixmatch.com/ws/1.1/token.get?app_id=web-desktop-app-v1.0",
-            mapOf("Cookie" to "x-mxm-user-id="),
-        ) ?: return null
-        val token = runCatching {
-            json.parseToJsonElement(resp).jsonObject["message"]?.jsonObject
-                ?.get("body")?.jsonObject?.get("user_token")?.jsonPrimitive?.content
-        }.getOrNull()
-        if (!isValidMxmToken(token)) {
-            SmoothLyricsConfig.musixmatchUserToken = ""
-            SmoothLyricsConfig.musixmatchTokenExpiryMs = 0L
-            mxmBlockedUntilMs = now + 10L * 60L * 1000L
-            return null
-        }
-        SmoothLyricsConfig.musixmatchUserToken = token!!
-        SmoothLyricsConfig.musixmatchTokenExpiryMs = now + 50L * 60L * 1000L
-        return token
-    }
-
-    private fun isValidMxmToken(token: String?): Boolean {
-        if (token.isNullOrBlank()) return false
-        if (token == "UpgradeOnlyUpgradeOnlyUpgradeOnlyUpgradeOnly") return false
-        if (token.all { it == '0' }) return false
-        return token.length >= 20
     }
 
     private fun fetchSimpMusic(track: TrackQuery): String? {
@@ -2012,6 +2207,10 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
         runCatching { host?.log("[SmoothLyrics] $msg") }
     }
 
+    private fun debugLog(msg: String) {
+        if (SmoothLyricsConfig.debugLogs) log(msg)
+    }
+
     private fun enc(s: String): String = URLEncoder.encode(s, "UTF-8")
     private fun enc20(s: String): String = URLEncoder.encode(s, "UTF-8").replace("+", "%20")
 
@@ -2019,15 +2218,22 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
         const val ID_AUTO_PARALLEL = "smooth-auto-parallel"
         const val ID_APPLE_DIRECT = "smooth-apple-music"
         const val ID_LRCRED = "smooth-lrc-red"
+        const val ID_ZARZ = "smooth-zarz"
+        const val ID_PAXSENIX = "smooth-paxsenix"
+        const val ID_BINIMUM_STORAGE = "smooth-binimum-storage"
         const val ID_UNISON = "smooth-unison"
+        const val ID_LASTWAVE = "smooth-lastwave"
         const val ID_LYRICSPLUS = "smooth-lyricsplus"
+        const val ID_LRCMUX = "smooth-lrcmux"
         const val ID_BETTERLYRICS = "smooth-betterlyrics"
         const val ID_AMLL_TTML = "smooth-amll-ttml"
         const val ID_DEEZER = "smooth-deezer"
         const val ID_NETEASE = "smooth-netease"
         const val ID_KUGOU = "smooth-kugou"
         const val ID_QQMUSIC = "smooth-qqmusic"
-        const val ID_MUSIXMATCH = "smooth-musixmatch"
+        const val ID_KUWO = "smooth-kuwo"
+        const val ID_LRCAPI = "smooth-lrcapi"
+        const val ID_PETITLYRICS = "smooth-petitlyrics"
         const val ID_SIMPMUSIC = "smooth-simpmusic"
         const val ID_LRCLIB = "smooth-lrclib"
         const val ID_GENIUS = "smooth-genius"
@@ -2036,15 +2242,22 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
         private val INDIVIDUAL_PRIORITY = listOf(
             ID_APPLE_DIRECT,
             ID_LRCRED,
+            ID_ZARZ,
+            ID_PAXSENIX,
+            ID_BINIMUM_STORAGE,
             ID_UNISON,
+            ID_LASTWAVE,
             ID_LYRICSPLUS,
+            ID_LRCMUX,
             ID_BETTERLYRICS,
             ID_AMLL_TTML,
             ID_DEEZER,
             ID_NETEASE,
             ID_KUGOU,
             ID_QQMUSIC,
-            ID_MUSIXMATCH,
+            ID_KUWO,
+            ID_LRCAPI,
+            ID_PETITLYRICS,
             ID_SIMPMUSIC,
             ID_LRCLIB,
             ID_GENIUS,
@@ -2058,7 +2271,7 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
         private const val UNVERIFIED_GRACE_WINDOW_MS = 1_200L
         private const val SUBOPTIMAL_AUTO_CACHE_TTL_MS = 5_000L
         private val AGENT_TAG_REGEX = Regex("""\{agent:([^}]+)\}""")
-        private val CHINESE_IDS = setOf(ID_NETEASE, ID_KUGOU, ID_QQMUSIC)
+        private val CHINESE_IDS = setOf(ID_NETEASE, ID_KUGOU, ID_QQMUSIC, ID_KUWO)
         private val CJK_SCRIPTS = setOf("HAN", "KANA")
         private val WHITESPACE_REGEX = Regex("""\s+""")
         private val ARTIST_SPLIT_REGEX = Regex("""\s*(?:,|&|;|\bfeat\.?\b|\bft\.?\b|\bfeaturing\b)\s*""", RegexOption.IGNORE_CASE)
@@ -2098,10 +2311,11 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
 
         private val SYNCED_LINE_START_REGEX = Regex("""^\[\d{1,2}:\d{2}\.\d{2,3}\]""")
         private val SYNCED_LINE_MULTI_REGEX = Regex("""^\[\d{1,2}:\d{2}\.\d{2,3}\]""", RegexOption.MULTILINE)
-        private val STANDARD_LRC_REGEX = Regex("""^\[(\d{1,2}):(\d{2}\.\d{2,3})\](.*)$""")
         private val ENHANCED_TAG_REGEX = Regex("""<\d{1,2}:\d{2}\.\d{2,3}>""")
-        private val CLEAN_BRACKETS_REGEX = Regex("""\s*[(\[]\s*(?:from|feat\.?|ft\.?|featuring|original motion picture|soundtrack|official|lyric|audio|video|anniversary edition)[^)\]]*[)\]]""", RegexOption.IGNORE_CASE)
-        private val CLEAN_SUFFIX_REGEX = Regex("""\s*-\s*(?:from\s+".*"|single|remaster(?:ed)?(?:\s+\d{4})?)\s*$""", RegexOption.IGNORE_CASE)
+        private val CLEAN_BRACKETS_REGEX = Regex("""\s*(?:[(\[]\s*(?:from|feat\.?|ft\.?|featuring|original motion picture|soundtrack|official|lyric|audio|video|anniversary edition|tv\s*size|short\s*ver\.?|full\s*ver\.?|movie\s*ver\.?)[^)\]]*[)\]]|[「『【][^」』】]*(?:tv|ver\.?|full|size|ost|theme|ed|op)[^」』】]*[」』】])""", RegexOption.IGNORE_CASE)
+        private val CLEAN_SUFFIX_REGEX = Regex("""\s*-\s*(?:from\s+".*"|single|remaster(?:ed)?(?:\s+\d{4})?|tv\s*size|full\s*ver\.?|short\s*ver\.?)\s*$""", RegexOption.IGNORE_CASE)
+        private val PETIT_ID_REGEX = Regex("""/lyrics/(\d+)""")
+        private val PETIT_CANVAS_REGEX = Regex("""<canvas[^>]*id=["']lyrics["'][^>]*>(.*?)</canvas>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
         private val APPLE_INDEX_JS_REGEX = Regex("""/assets/index(?:-legacy)?[~-][a-zA-Z0-9_-]+\.js""")
         private val APPLE_JWT_REGEX = Regex("""eyJ[a-zA-Z0-9_-]+\.eyJ[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+""")
         private val LRC_TIME_PREFIX_REGEX = Regex("""^(?:\[\d{1,2}:\d{2}(?:\.\d{1,3})?\])+""")
