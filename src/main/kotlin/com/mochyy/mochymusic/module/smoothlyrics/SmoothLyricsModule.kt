@@ -39,15 +39,19 @@ import kotlin.math.abs
 import kotlin.math.roundToLong
 
 /**
- * Smooth Lyrics v3.6.1
+ * Smooth Lyrics v3.6.3
  *
- * Single-flight race fix:
- * - Coalesced concurrent lookupPublicAppleCatalog() and searchLrcRedHits() calls with per-key locks
- *   so Zarz, Paxsenix, BiniLyrics, and Deezer share ONE HTTP lookup instead of stampeding 4-5x.
- * - Coalesced concurrent fetchSingleRawCached() calls via in-flight Deferred map so Smooth Auto and
- *   individual provider sheet checks never duplicate network requests.
- * - Raised AUTO_WORD_WAIT_MS (6s -> 8s) and AUTO_HARD_TIMEOUT_MS (8s -> 10s) so word-synced
- *   sources reliably beat fast line-synced hits on mobile networks.
+ * Auto-picker & verification fixes:
+ * - Raised WORD_GRACE_WINDOW_MS (600ms -> 2.8s) and UNVERIFIED_GRACE_WINDOW_MS (1.2s -> 3.5s)
+ *   so fast non-duet sources never cut off slower duet TTML sources (Apple/lrc.red/Zarz/Paxsenix/
+ *   BiniLyrics/Unison/BetterLyrics).
+ * - Non-duet word-synced auto winners now use a short 10s TTL (instead of 30 min) and upgrade
+ *   whenever a duet or fuller (lineCount + 5) hit arrives in rawResultCache.
+ * - selectBestByScriptAndTier() now penalizes truncated hits (<65% of longest hit's lines when
+ *   longest >= 25) right after tier, then prefers verified -> duet (cov >= 60%) -> cov >= 80%.
+ * - Atomic inFlightRaw.remove(rawKey, deferred) to eliminate eviction races.
+ * - Added metadata scoreTrack() verification to fetchLrcMux() and title match verification to
+ *   fetchPetitLyrics().
  */
 class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, ModuleArt {
     override val adds: Set<ModuleFeature> = setOf(ModuleFeature.Lyrics)
@@ -58,7 +62,7 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
         id = "smooth-lyrics",
         name = "Smooth Lyrics (Multi-Source)",
         description = "Parallel auto-picker + 22 individual keyless providers with shared Apple ISRC/ID cache, raw script-consensus guard, per-script romanization, and fixed word end times.",
-        version = "3.6.2",
+        version = "3.6.3",
         author = "void",
         sourceUrl = "https://github.com/Void-0028/mochy-smooth-lyrics",
     )
@@ -146,7 +150,7 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
     )
 
     private data class RawEntry(val text: String?, val verified: Boolean, val script: String, val expiresAtMs: Long)
-    private data class RomanizedEntry(val value: String?, val expiresAtMs: Long, val tier: Int = 0, val featureScore: Int = 0)
+    private data class RomanizedEntry(val value: String?, val expiresAtMs: Long, val tier: Int = 0, val featureScore: Int = 0, val lineCount: Int = 0)
     private data class LrcRedHit(val isrc: String, val title: String, val artist: String, val album: String?, val durationMs: Long?)
     private data class LrcRedSearchCache(val hits: List<LrcRedHit>, val expiresAtMs: Long)
     private data class AppleCatalogHit(val id: String, val isrc: String?)
@@ -232,7 +236,7 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
     }
 
     /**
-     * Launches all 15 individual providers simultaneously on [prefetchScope] fetching RAW
+     * Launches all 22 individual providers simultaneously on [prefetchScope] fetching RAW
      * (un-romanized) lyrics so:
      *   1. Script/language consensus catches wrong-language dubs (e.g. Telugu vs Tamil).
      *   2. Only the winning lyrics actually get romanized (zero rate-limit waste!).
@@ -265,15 +269,20 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
         if (cachedBest != null && cachedBest.text != null && cachedBest.verified) {
             val isUpgrade = cachedAuto == null ||
                 cachedBest.tier > cachedAuto.tier ||
-                (cachedBest.tier == cachedAuto.tier && cachedBest.featureScore > cachedAuto.featureScore)
+                (cachedBest.tier == cachedAuto.tier && cachedBest.featureScore > cachedAuto.featureScore) ||
+                (cachedBest.tier == cachedAuto.tier && cachedBest.lineCount >= cachedAuto.lineCount + 5)
             if (isUpgrade && (cachedBest.tier >= 3 || (cachedAuto != null && cachedBest.tier >= 2))) {
                 val upgraded = applyRomanizationCached(cachedBest.id, track, cachedBest.text)
-                val ttl = if (cachedBest.tier >= 3) HIT_CACHE_TTL_MS else SUBOPTIMAL_AUTO_CACHE_TTL_MS
-                putRomanizedCache(autoRomKey, upgraded, ttl, tier = cachedBest.tier, featureScore = cachedBest.featureScore)
+                val ttl = when {
+                    cachedBest.tier >= 3 && cachedBest.hasDuet -> HIT_CACHE_TTL_MS
+                    cachedBest.tier >= 3 -> NON_DUET_WORD_CACHE_TTL_MS
+                    else -> SUBOPTIMAL_AUTO_CACHE_TTL_MS
+                }
+                putRomanizedCache(autoRomKey, upgraded, ttl, tier = cachedBest.tier, featureScore = cachedBest.featureScore, lineCount = cachedBest.lineCount)
                 return upgraded
             }
         }
-        if (cachedAuto != null && (cachedBest == null || cachedBest.tier < cachedAuto.tier || (cachedBest.tier == cachedAuto.tier && cachedBest.featureScore <= cachedAuto.featureScore))) {
+        if (cachedAuto != null && (cachedBest == null || cachedBest.tier < cachedAuto.tier || (cachedBest.tier == cachedAuto.tier && cachedBest.featureScore <= cachedAuto.featureScore && cachedBest.lineCount < cachedAuto.lineCount + 5))) {
             return cachedAuto.value
         }
         romanizedCache.remove(autoRomKey)
@@ -334,8 +343,12 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
         if (winner != null && winner.text != null) {
             log("AutoParallel winner for '${track.title}': ${winner.id} (tier=${winner.tier}, cov=${winner.wordCoveragePct}%, duet=${winner.hasDuet}, bg=${winner.hasBackground}, verified=${winner.verified}, script=${winner.script}, ${System.currentTimeMillis() - startMs}ms)")
             val finalLyrics = applyRomanizationCached(winner.id, track, winner.text)
-            val ttl = if (winner.tier >= 3) HIT_CACHE_TTL_MS else SUBOPTIMAL_AUTO_CACHE_TTL_MS
-            putRomanizedCache(autoRomKey, finalLyrics, ttl, tier = winner.tier, featureScore = winner.featureScore)
+            val ttl = when {
+                winner.tier >= 3 && winner.hasDuet -> HIT_CACHE_TTL_MS
+                winner.tier >= 3 -> NON_DUET_WORD_CACHE_TTL_MS
+                else -> SUBOPTIMAL_AUTO_CACHE_TTL_MS
+            }
+            putRomanizedCache(autoRomKey, finalLyrics, ttl, tier = winner.tier, featureScore = winner.featureScore, lineCount = winner.lineCount)
             return finalLyrics
         }
         if (remaining == 0) {
@@ -393,13 +406,18 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
             safeHits
         }
 
+        val maxTier = pool.maxOfOrNull { it.tier } ?: 0
+        val longestInTopTier = pool.filter { it.tier == maxTier }.maxOfOrNull { it.lineCount } ?: 0
+        val truncThreshold = if (longestInTopTier >= 25) (longestInTopTier * 65) / 100 else 0
+
         return pool.maxWithOrNull(
             compareBy<RaceOutcome> { it.tier }
+                .thenBy { if (truncThreshold > 0 && it.lineCount < truncThreshold) 0 else 1 }
                 .thenBy { if (it.verified) 1 else 0 }
+                .thenBy { if (it.tier == 3 && it.hasDuet && it.wordCoveragePct >= 60) 1 else 0 }
                 .thenBy { if (it.tier == 3 && it.wordCoveragePct >= 80) 1 else 0 }
-                .thenBy { if (it.hasDuet) 1 else 0 }
                 .thenBy { if (it.hasBackground) 1 else 0 }
-                .thenBy { it.lineCount.coerceAtLeast(0) / 10 }
+                .thenBy { it.lineCount.coerceAtLeast(0) / 5 }
                 .thenByDescending { it.rank },
         )
     }
@@ -448,12 +466,9 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
             return runCatching { existing.await() }.getOrNull()
         }
         val deferred = prefetchScope.async {
-            try {
-                fetchSingleRawUncached(providerId, track, rawKey)
-            } finally {
-                inFlightRaw.remove(rawKey)
-            }
+            fetchSingleRawUncached(providerId, track, rawKey)
         }
+        deferred.invokeOnCompletion { inFlightRaw.remove(rawKey, deferred) }
         val raced = inFlightRaw.putIfAbsent(rawKey, deferred)
         if (raced != null) {
             deferred.cancel()
@@ -517,9 +532,11 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
                 if (res != null) emitLines(res.first, mode, offRom, preserveAgents) to res.second
                 else null to false
             }
-            ID_LRCMUX -> fetchLrcMux(cleanTrack, track)?.let { lines ->
-                emitLines(lines, mode, offRom, preserveAgents)
-            } to true
+            ID_LRCMUX -> {
+                val res = fetchLrcMux(cleanTrack, track)
+                if (res != null) emitLines(res.first, mode, offRom, preserveAgents) to res.second
+                else null to false
+            }
             ID_BETTERLYRICS -> fetchBetterLyricsTtml(cleanTrack)?.let { formatTtml(it, mode, offRom, preserveAgents) } to true
             ID_AMLL_TTML -> fetchAmllTtml(cleanTrack)?.let { formatTtml(it, mode, offRom, preserveAgents) } to true
             ID_DEEZER -> fetchDeezer(cleanTrack, track)?.let { (lines, raw) ->
@@ -731,14 +748,14 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
         return false
     }
 
-    private fun putRomanizedCache(key: String, value: String?, customTtlMs: Long? = null, tier: Int = 0, featureScore: Int = 0) {
+    private fun putRomanizedCache(key: String, value: String?, customTtlMs: Long? = null, tier: Int = 0, featureScore: Int = 0, lineCount: Int = 0) {
         val now = System.currentTimeMillis()
         if (romanizedCache.size > MAX_RESULT_CACHE) {
             romanizedCache.entries.removeIf { now >= it.value.expiresAtMs }
             if (romanizedCache.size > MAX_RESULT_CACHE) romanizedCache.clear()
         }
         val ttl = customTtlMs ?: if (value != null) HIT_CACHE_TTL_MS else MISS_CACHE_TTL_MS
-        romanizedCache[key] = RomanizedEntry(value, now + ttl, tier, featureScore)
+        romanizedCache[key] = RomanizedEntry(value, now + ttl, tier, featureScore, lineCount)
     }
 
     private fun emitLines(
@@ -1602,8 +1619,8 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
         return null
     }
 
-    /** LRCMux (api.lrcmux.dev): keyless KPOE v2 compat reusing parseLyricsPlusJson(). */
-    private fun fetchLrcMux(cleanTrack: TrackQuery, rawTrack: TrackQuery): List<LyricsTimingFixer.LyricLine>? {
+    /** LRCMux (api.lrcmux.dev): keyless KPOE v2 compat with metadata verification. */
+    private fun fetchLrcMux(cleanTrack: TrackQuery, rawTrack: TrackQuery): Pair<List<LyricsTimingFixer.LyricLine>, Boolean>? {
         val durSec = rawTrack.durationMs?.div(1000L)?.toInt() ?: 0
         for (artist in allArtists(cleanTrack).take(2).ifEmpty { listOf("") }) {
             val params = buildString {
@@ -1612,10 +1629,29 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
                 if (durSec > 0) append("&duration=").append(durSec)
             }
             val body = httpGet("https://api.lrcmux.dev/compat/kpoe/v2/lyrics/get?$params") ?: continue
-            val lines = runCatching {
-                LyricsConverter.parseLyricsPlusJson(body).second.takeIf { it.isNotEmpty() }
+            val parsed = runCatching {
+                val root = json.parseToJsonElement(body).jsonObject
+                val meta = root["metadata"]?.jsonObject
+                val metaTitle = meta?.get("title")?.jsonPrimitive?.content?.takeIf { it.isNotBlank() && it != "null" }
+                val metaArtist = meta?.get("artist")?.jsonPrimitive?.content?.takeIf { it.isNotBlank() && it != "null" }
+                val verified = if (metaTitle != null && metaArtist != null) {
+                    val cand = CatalogTrack(
+                        id = "lrcmux",
+                        title = metaTitle,
+                        artist = metaArtist,
+                        album = meta["album"]?.jsonPrimitive?.content,
+                        durationMs = parseClockDurationMs(meta["totalDuration"]?.jsonPrimitive?.content),
+                    )
+                    if (scoreTrack(rawTrack, cand) < 0.55f) return@runCatching null
+                    true
+                } else {
+                    false
+                }
+                val lines = LyricsConverter.parseLyricsPlusJson(body).second.takeIf { it.isNotEmpty() }
+                    ?: return@runCatching null
+                lines to verified
             }.getOrNull()
-            if (lines != null) return lines
+            if (parsed != null) return parsed
         }
         return null
     }
@@ -1676,7 +1712,7 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
         return null
     }
 
-    /** PetitLyrics (petitlyrics.com): Japanese / anime lyrics via HTML canvas fallback. */
+    /** PetitLyrics (petitlyrics.com): Japanese / anime lyrics via HTML canvas with title verification. */
     private fun fetchPetitLyrics(track: TrackQuery): String? {
         val artist = primaryArtist(track)
         val params = buildString {
@@ -1684,16 +1720,23 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
             if (artist.isNotEmpty()) append("&artist=").append(enc(artist))
         }
         val searchHtml = httpGet("https://petitlyrics.com/search_lyrics?$params") ?: return null
-        val id = PETIT_ID_REGEX.find(searchHtml)?.groupValues?.get(1) ?: return null
-        val pageHtml = httpGet("https://petitlyrics.com/lyrics/$id") ?: return null
-        val canvasBody = PETIT_CANVAS_REGEX.find(pageHtml)?.groupValues?.get(1) ?: return null
-        return decodeHtmlEntities(canvasBody)
-            .replace("\r\n", "\n")
-            .lines()
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-            .joinToString("\n")
-            .takeIf { it.lines().size >= 3 }
+        val normTitle = TrackMatcher.core(track.title)
+        val ids = PETIT_ID_REGEX.findAll(searchHtml).map { it.groupValues[1] }.distinct().take(3)
+        for (id in ids) {
+            val pageHtml = httpGet("https://petitlyrics.com/lyrics/$id") ?: continue
+            val pageTitle = Regex("""<title>(.*?)</title>""", RegexOption.IGNORE_CASE).find(pageHtml)
+                ?.groupValues?.get(1)?.let(::decodeHtmlEntities).orEmpty()
+            if (normTitle.isNotEmpty() && !TrackMatcher.core(pageTitle).contains(normTitle)) continue
+            val canvasBody = PETIT_CANVAS_REGEX.find(pageHtml)?.groupValues?.get(1) ?: continue
+            val text = decodeHtmlEntities(canvasBody)
+                .replace("\r\n", "\n")
+                .lines()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .joinToString("\n")
+            if (text.lines().size >= 3) return text
+        }
+        return null
     }
 
     private fun resolveDeezerIdByIsrc(isrc: String, track: TrackQuery): String? {
@@ -2320,8 +2363,9 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
         private const val PER_PROVIDER_TIMEOUT_MS = 10_500L
         private const val AUTO_HARD_TIMEOUT_MS = 10_000L
         private const val AUTO_WORD_WAIT_MS = 8_000L
-        private const val WORD_GRACE_WINDOW_MS = 600L
-        private const val UNVERIFIED_GRACE_WINDOW_MS = 1_200L
+        private const val WORD_GRACE_WINDOW_MS = 2_800L
+        private const val UNVERIFIED_GRACE_WINDOW_MS = 3_500L
+        private const val NON_DUET_WORD_CACHE_TTL_MS = 10_000L
         private const val SUBOPTIMAL_AUTO_CACHE_TTL_MS = 5_000L
         private val AGENT_TAG_REGEX = Regex("""\{agent:([^}]+)\}""")
         private val CHINESE_IDS = setOf(ID_NETEASE, ID_KUGOU, ID_QQMUSIC, ID_KUWO)
