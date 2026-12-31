@@ -39,17 +39,15 @@ import kotlin.math.abs
 import kotlin.math.roundToLong
 
 /**
- * Smooth Lyrics v3.6.0
+ * Smooth Lyrics v3.6.1
  *
- * Major provider & quality release:
- * - Added 8 live-verified keyless providers: LastWave (clashgram.org), LRCMux (api.lrcmux.dev),
- *   LrcAPI (api.lrc.cx), Zarz (api.zarz.moe), Paxsenix (lyrics.paxsenix.org), BiniLyrics direct
- *   ISRC storage (lyrics-storage.binimum.org), Kuwo (www.kuwo.cn), and PetitLyrics (petitlyrics.com).
- * - Removed Musixmatch (honeypot token) while keeping SimpMusic for non-India users.
- * - Shared public Apple Music catalog ID/ISRC cache across Apple Direct, Deezer, Zarz, Paxsenix,
- *   and BiniLyrics Storage.
- * - Completeness tie-breaker in Smooth Auto, anime bracket title cleaning, per-script-group
- *   romanization with persisted line cache, and optional debug_logs toggle (off by default).
+ * Single-flight race fix:
+ * - Coalesced concurrent lookupPublicAppleCatalog() and searchLrcRedHits() calls with per-key locks
+ *   so Zarz, Paxsenix, BiniLyrics, and Deezer share ONE HTTP lookup instead of stampeding 4-5x.
+ * - Coalesced concurrent fetchSingleRawCached() calls via in-flight Deferred map so Smooth Auto and
+ *   individual provider sheet checks never duplicate network requests.
+ * - Raised AUTO_WORD_WAIT_MS (6s -> 8s) and AUTO_HARD_TIMEOUT_MS (8s -> 10s) so word-synced
+ *   sources reliably beat fast line-synced hits on mobile networks.
  */
 class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, ModuleArt {
     override val adds: Set<ModuleFeature> = setOf(ModuleFeature.Lyrics)
@@ -60,7 +58,7 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
         id = "smooth-lyrics",
         name = "Smooth Lyrics (Multi-Source)",
         description = "Parallel auto-picker + 22 individual keyless providers with shared Apple ISRC/ID cache, raw script-consensus guard, per-script romanization, and fixed word end times.",
-        version = "3.6.0",
+        version = "3.6.1",
         author = "void",
         sourceUrl = "https://github.com/Void-0028/mochy-smooth-lyrics",
     )
@@ -173,7 +171,10 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
     private val rawResultCache = ConcurrentHashMap<String, RawEntry>()
     private val romanizedCache = ConcurrentHashMap<String, RomanizedEntry>()
     private val lrcRedSearchCache = ConcurrentHashMap<String, LrcRedSearchCache>()
+    private val lrcRedLocks = ConcurrentHashMap<String, Any>()
     private val appleCatalogCache = ConcurrentHashMap<String, AppleCatalogCache>()
+    private val appleCatalogLocks = ConcurrentHashMap<String, Any>()
+    private val inFlightRaw = ConcurrentHashMap<String, kotlinx.coroutines.Deferred<RawEntry?>>()
     private val prefetchedSongs = ConcurrentHashMap<String, Long>()
     private val prefetchScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -441,6 +442,32 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
             if (now < entry.expiresAtMs) return entry
             rawResultCache.remove(rawKey)
         }
+
+        // Single-flight: coalesce overlapping fetches for the exact same (provider, track, settings)
+        inFlightRaw[rawKey]?.let { existing ->
+            return runCatching { existing.await() }.getOrNull()
+        }
+        val deferred = prefetchScope.async {
+            try {
+                fetchSingleRawUncached(providerId, track, rawKey)
+            } finally {
+                inFlightRaw.remove(rawKey)
+            }
+        }
+        val raced = inFlightRaw.putIfAbsent(rawKey, deferred)
+        if (raced != null) {
+            deferred.cancel()
+            return runCatching { raced.await() }.getOrNull()
+        }
+        return runCatching { deferred.await() }.getOrNull()
+    }
+
+    private suspend fun fetchSingleRawUncached(providerId: String, track: TrackQuery, rawKey: String): RawEntry? {
+        val rawTitle = track.title.trim()
+        if (rawTitle.isEmpty()) return null
+        val modeId = SmoothLyricsConfig.timingMode
+        val preserveAgents = SmoothLyricsConfig.preserveAgents
+        val now = System.currentTimeMillis()
 
         val cleaned = cleanTrackTitle(rawTitle)
         val hasDifferentClean = !cleaned.equals(rawTitle, ignoreCase = true)
@@ -889,6 +916,19 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
             if (now < cached.expiresAtMs) return cached.hits
             lrcRedSearchCache.remove(key)
         }
+        val lock = lrcRedLocks.computeIfAbsent(key) { Any() }
+        synchronized(lock) {
+            val nowLocked = System.currentTimeMillis()
+            lrcRedSearchCache[key]?.let { cached ->
+                if (nowLocked < cached.expiresAtMs) return cached.hits
+                lrcRedSearchCache.remove(key)
+            }
+            return searchLrcRedHitsLocked(track, artists, key)
+        }
+    }
+
+    private fun searchLrcRedHitsLocked(track: TrackQuery, artists: List<String>, key: String): List<LrcRedHit> {
+        val now = System.currentTimeMillis()
 
         val collected = LinkedHashMap<String, LrcRedHit>()
         // Try each credited artist (handles composer-first Indian tracks where lrc.red indexes the singer)
@@ -1392,6 +1432,19 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
             if (now < cached.expiresAtMs) return cached.hits
             appleCatalogCache.remove(key)
         }
+        val lock = appleCatalogLocks.computeIfAbsent(key) { Any() }
+        synchronized(lock) {
+            val nowLocked = System.currentTimeMillis()
+            appleCatalogCache[key]?.let { cached ->
+                if (nowLocked < cached.expiresAtMs) return cached.hits
+                appleCatalogCache.remove(key)
+            }
+            return lookupPublicAppleCatalogLocked(track, key)
+        }
+    }
+
+    private fun lookupPublicAppleCatalogLocked(track: TrackQuery, key: String): List<AppleCatalogHit> {
+        val now = System.currentTimeMillis()
         val devToken = getAppleDevToken() ?: return emptyList()
         val headers = APPLE_WEB_HEADERS + mapOf(
             "Authorization" to "Bearer $devToken",
@@ -2264,9 +2317,9 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
             ID_LYRICS_OVH,
         )
 
-        private const val PER_PROVIDER_TIMEOUT_MS = 8_500L
-        private const val AUTO_HARD_TIMEOUT_MS = 8_000L
-        private const val AUTO_WORD_WAIT_MS = 6_000L
+        private const val PER_PROVIDER_TIMEOUT_MS = 10_500L
+        private const val AUTO_HARD_TIMEOUT_MS = 10_000L
+        private const val AUTO_WORD_WAIT_MS = 8_000L
         private const val WORD_GRACE_WINDOW_MS = 600L
         private const val UNVERIFIED_GRACE_WINDOW_MS = 1_200L
         private const val SUBOPTIMAL_AUTO_CACHE_TTL_MS = 5_000L
