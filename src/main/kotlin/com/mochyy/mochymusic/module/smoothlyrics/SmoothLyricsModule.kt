@@ -39,19 +39,13 @@ import kotlin.math.abs
 import kotlin.math.roundToLong
 
 /**
- * Smooth Lyrics v3.6.3
+ * Smooth Lyrics v3.6.5
  *
- * Auto-picker & verification fixes:
- * - Raised WORD_GRACE_WINDOW_MS (600ms -> 2.8s) and UNVERIFIED_GRACE_WINDOW_MS (1.2s -> 3.5s)
- *   so fast non-duet sources never cut off slower duet TTML sources (Apple/lrc.red/Zarz/Paxsenix/
- *   BiniLyrics/Unison/BetterLyrics).
- * - Non-duet word-synced auto winners now use a short 10s TTL (instead of 30 min) and upgrade
- *   whenever a duet or fuller (lineCount + 5) hit arrives in rawResultCache.
- * - selectBestByScriptAndTier() now penalizes truncated hits (<65% of longest hit's lines when
- *   longest >= 25) right after tier, then prefers verified -> duet (cov >= 60%) -> cov >= 80%.
- * - Atomic inFlightRaw.remove(rawKey, deferred) to eliminate eviction races.
- * - Added metadata scoreTrack() verification to fetchLrcMux() and title match verification to
- *   fetchPetitLyrics().
+ * True Full Race auto-picker:
+ * - Removed all premature grace-window exit timers (WORD_GRACE_WINDOW_MS / UNVERIFIED_GRACE_WINDOW_MS /
+ *   AUTO_WORD_WAIT_MS early break). All 22 providers run in parallel and Smooth Auto waits until
+ *   every provider finishes (up to 10s hard cap), stopping early ONLY when a verified, full
+ *   Word synced · duet (>=85% word coverage) hit arrives.
  */
 class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, ModuleArt {
     override val adds: Set<ModuleFeature> = setOf(ModuleFeature.Lyrics)
@@ -62,7 +56,7 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
         id = "smooth-lyrics",
         name = "Smooth Lyrics (Multi-Source)",
         description = "Parallel auto-picker + 22 individual keyless providers with shared Apple ISRC/ID cache, raw script-consensus guard, per-script romanization, and fixed word end times.",
-        version = "3.6.4",
+        version = "3.6.5",
         author = "void",
         sourceUrl = "https://github.com/Void-0028/mochy-smooth-lyrics",
     )
@@ -312,34 +306,18 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
 
         val hits = mutableListOf<RaceOutcome>()
         val startMs = System.currentTimeMillis()
-        var wordGraceDeadlineMs = Long.MAX_VALUE
 
+        // True Full Race: wait for ALL 22 providers to finish (up to AUTO_HARD_TIMEOUT_MS).
+        // Only exit early when a verified, full Word synced · duet (>=85% word coverage) arrives.
         while (remaining > 0) {
-            val elapsedMs = System.currentTimeMillis() - startMs
-            val hardLeft = (AUTO_HARD_TIMEOUT_MS - elapsedMs).coerceAtLeast(1L)
-            val bestWordSoFar = hits.filter { it.tier == 3 }.minByOrNull { it.rank }
-            val hasFullDuetTop = hits.any { it.tier == 3 && it.hasDuet && it.wordCoveragePct >= 85 && it.verified && it.rank <= 2 }
-            val hasAnyLine = hits.any { it.tier == 2 }
-
-            val waitMs = when {
-                hasFullDuetTop && (SmoothLyricsConfig.appleMusicMediaUserToken.isBlank() || hits.any { it.rank == 0 && it.tier == 3 && it.hasDuet && it.wordCoveragePct >= 85 }) -> 0L
-                bestWordSoFar != null -> (wordGraceDeadlineMs - System.currentTimeMillis()).coerceAtLeast(0L).coerceAtMost(hardLeft)
-                hasAnyLine && elapsedMs < AUTO_WORD_WAIT_MS -> (AUTO_WORD_WAIT_MS - elapsedMs).coerceAtMost(hardLeft)
-                hasAnyLine -> 0L
-                else -> hardLeft
-            }
-            if (waitMs <= 0L) break
-
-            val event = withTimeoutOrNull(waitMs) { channel.receive() } ?: break
+            val hardLeft = (AUTO_HARD_TIMEOUT_MS - (System.currentTimeMillis() - startMs)).coerceAtLeast(1L)
+            val event = withTimeoutOrNull(hardLeft) { channel.receive() } ?: break
             remaining--
             if (event.text != null) {
                 hits.add(event)
-                if (event.tier == 3 && wordGraceDeadlineMs == Long.MAX_VALUE) {
-                    // Give non-duet word hits a brief grace window so duet/bg sources
-                    // (e.g. lrc.red/Unison/BetterLyrics) or verified dub-checkers arrive.
-                    val grace = if (event.verified) WORD_GRACE_WINDOW_MS else UNVERIFIED_GRACE_WINDOW_MS
-                    wordGraceDeadlineMs = System.currentTimeMillis() + grace
-                }
+                val isUnbeatable = event.tier == 3 && event.verified && event.hasDuet && event.hasBackground && event.wordCoveragePct >= 85
+                val isAppleDuetTop = event.rank == 0 && event.tier == 3 && event.verified && event.hasDuet && event.wordCoveragePct >= 85
+                if (isUnbeatable || isAppleDuetTop) break
             }
         }
 
@@ -2390,9 +2368,6 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
 
         private const val PER_PROVIDER_TIMEOUT_MS = 10_500L
         private const val AUTO_HARD_TIMEOUT_MS = 10_000L
-        private const val AUTO_WORD_WAIT_MS = 8_000L
-        private const val WORD_GRACE_WINDOW_MS = 2_800L
-        private const val UNVERIFIED_GRACE_WINDOW_MS = 3_500L
         private const val NON_DUET_WORD_CACHE_TTL_MS = 10_000L
         private const val SUBOPTIMAL_AUTO_CACHE_TTL_MS = 5_000L
         private val AGENT_TAG_REGEX = Regex("""\{agent:([^}]+)\}""")
