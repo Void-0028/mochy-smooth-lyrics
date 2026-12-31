@@ -1540,7 +1540,7 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
                     } else {
                         emptyList()
                     }
-                    out.add(LyricsTimingFixer.LyricLine(startMs / 1000.0, lineText, words, isBg = isBg))
+                    out.add(LyricsTimingFixer.LyricLine(startMs / 1000.0, lineText, words, isBackground = isBg))
                 }
                 out.takeIf { it.isNotEmpty() }?.let { it to null }
             }.getOrNull()
