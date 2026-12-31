@@ -1,8 +1,8 @@
 {
   "packId": "com.mochyy.pack.smooth.lyrics",
   "name": "Smooth Lyrics",
-  "version": "3.6.3",
-  "versionCode": 23,
+  "version": "3.6.4",
+  "versionCode": 24,
   "description": "Parallel-first Smooth Auto picker + 22 individual keyless providers (incl. LastWave, LRCMux, LrcAPI, Zarz, Paxsenix, BiniLyrics, Kuwo, PetitLyrics), shared Apple ISRC/ID cache, per-script romanization cache, and optional debug logs.",
   "author": "void",
   "sourceUrl": "https://github.com/Void-0028/mochy-smooth-lyrics",

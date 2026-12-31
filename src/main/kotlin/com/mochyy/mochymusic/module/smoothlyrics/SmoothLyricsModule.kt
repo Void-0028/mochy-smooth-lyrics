@@ -62,7 +62,7 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
         id = "smooth-lyrics",
         name = "Smooth Lyrics (Multi-Source)",
         description = "Parallel auto-picker + 22 individual keyless providers with shared Apple ISRC/ID cache, raw script-consensus guard, per-script romanization, and fixed word end times.",
-        version = "3.6.3",
+        version = "3.6.4",
         author = "void",
         sourceUrl = "https://github.com/Void-0028/mochy-smooth-lyrics",
     )
@@ -178,6 +178,7 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
     private val lrcRedLocks = ConcurrentHashMap<String, Any>()
     private val appleCatalogCache = ConcurrentHashMap<String, AppleCatalogCache>()
     private val appleCatalogLocks = ConcurrentHashMap<String, Any>()
+    private val hostBlockedUntilMs = ConcurrentHashMap<String, Long>()
     private val inFlightRaw = ConcurrentHashMap<String, kotlinx.coroutines.Deferred<RawEntry?>>()
     private val prefetchedSongs = ConcurrentHashMap<String, Long>()
     private val prefetchScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -214,6 +215,9 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
         rawResultCache.clear()
         romanizedCache.clear()
         appleCatalogCache.clear()
+        lrcRedLocks.clear()
+        appleCatalogLocks.clear()
+        hostBlockedUntilMs.clear()
         prefetchedSongs.clear()
         simpMusicBlockedUntilMs = 0L
     }
@@ -966,6 +970,7 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
         if (lrcRedSearchCache.size > MAX_SEARCH_CACHE) {
             lrcRedSearchCache.entries.removeIf { now >= it.value.expiresAtMs }
             if (lrcRedSearchCache.size > MAX_SEARCH_CACHE) lrcRedSearchCache.clear()
+            lrcRedLocks.keys.removeIf { it !in lrcRedSearchCache }
         }
         lrcRedSearchCache[key] = LrcRedSearchCache(hits, now + SEARCH_CACHE_TTL_MS)
         return hits
@@ -1509,6 +1514,7 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
         if (appleCatalogCache.size > MAX_SEARCH_CACHE) {
             appleCatalogCache.entries.removeIf { now >= it.value.expiresAtMs }
             if (appleCatalogCache.size > MAX_SEARCH_CACHE) appleCatalogCache.clear()
+            appleCatalogLocks.keys.removeIf { it !in appleCatalogCache }
         }
         appleCatalogCache[key] = AppleCatalogCache(found, now + if (found.isNotEmpty()) SEARCH_CACHE_TTL_MS else MISS_CACHE_TTL_MS)
         return found
@@ -2246,13 +2252,22 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
         httpGetWithCode(url, headers)?.second
 
     private fun httpGetWithCode(url: String, headers: Map<String, String> = emptyMap()): Pair<Int, String?>? = runCatching {
+        val urlHost = runCatching { URI(url).host?.lowercase() }.getOrNull()
+        val now = System.currentTimeMillis()
+        if (urlHost != null) {
+            val blockedUntil = hostBlockedUntilMs[urlHost]
+            if (blockedUntil != null) {
+                if (now < blockedUntil) return@runCatching null
+                hostBlockedUntilMs.remove(urlHost, blockedUntil)
+            }
+        }
         val h = host
         val allHeaders = buildMap {
             put("User-Agent", h?.userAgent ?: "Mochy (+https://github.com/realidkroo/Mochy-Music)")
             put("Accept", "application/json, text/plain, */*")
             putAll(headers)
         }
-        if (h != null) {
+        val result: Pair<Int, String?> = if (h != null) {
             val resp = h.http(HttpRequest(url = url, headers = allHeaders))
             val body = if (resp.code in 200..299) resp.body.decodeToString() else null
             resp.code to body
@@ -2269,6 +2284,19 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
                 conn.disconnect()
             }
         }
+        // Only cool down on rate-limit / outage / block codes — NEVER on 404 ("song not found").
+        if (urlHost != null && urlHost != "amp-api.music.apple.com" && urlHost != "music.apple.com") {
+            val cooldownMs = when (result.first) {
+                429, 503 -> 60_000L
+                403 -> 120_000L
+                else -> 0L
+            }
+            if (cooldownMs > 0L) {
+                hostBlockedUntilMs[urlHost] = now + cooldownMs
+                debugLog("Cooldown ${cooldownMs / 1000}s for $urlHost (HTTP ${result.first})")
+            }
+        }
+        result
     }.getOrNull()
 
     private fun httpPost(url: String, jsonBody: String, headers: Map<String, String> = emptyMap()): String? = runCatching {
