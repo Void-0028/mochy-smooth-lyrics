@@ -56,7 +56,7 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
         id = "smooth-lyrics",
         name = "Smooth Lyrics (Multi-Source)",
         description = "Parallel auto-picker + 22 individual keyless providers with shared Apple ISRC/ID cache, raw script-consensus guard, per-script romanization, and fixed word end times.",
-        version = "3.6.5",
+        version = "3.6.6",
         author = "void",
         sourceUrl = "https://github.com/Void-0028/mochy-smooth-lyrics",
     )
@@ -1570,6 +1570,7 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
                 }
                 val rawLines = root["lines"]?.jsonArray ?: return@runCatching null
                 val out = mutableListOf<LyricsTimingFixer.LyricLine>()
+                var anyMissingWordEnd = false
                 for (el in rawLines) {
                     val obj = el.jsonObject
                     val startMs = obj["start"]?.jsonPrimitive?.content?.toDoubleOrNull() ?: continue
@@ -1583,12 +1584,18 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
                             val wo = wEl.jsonObject
                             val wt = LyricsTimingFixer.normalizeSpaces(wo["text"]?.jsonPrimitive?.content.orEmpty())
                             val ws = wo["start"]?.jsonPrimitive?.content?.toDoubleOrNull() ?: return@mapNotNull null
-                            if (wt.isEmpty()) null else wt to ws
+                            val we = wo["end"]?.jsonPrimitive?.content?.toDoubleOrNull()
+                            if (wt.isEmpty()) null else Triple(wt, ws, we)
                         }
-                        rawWords.mapIndexed { idx, (wt, ws) ->
-                            val nextMs = rawWords.getOrNull(idx + 1)?.second ?: maxOf(ws + 150.0, endMs)
+                        rawWords.mapIndexed { idx, (wt, ws, we) ->
+                            val resolvedEndMs = if (we != null && we > ws) {
+                                we
+                            } else {
+                                anyMissingWordEnd = true
+                                rawWords.getOrNull(idx + 1)?.second ?: maxOf(ws + 150.0, endMs)
+                            }
                             val s = ws / 1000.0
-                            val e = maxOf(s + 0.02, nextMs / 1000.0)
+                            val e = maxOf(s + 0.02, resolvedEndMs / 1000.0)
                             LyricsTimingFixer.Word(wt, s, e)
                         }
                     } else {
@@ -1596,7 +1603,13 @@ class SmoothLyricsModule : MultiLyricsModule, LyricsModule, ModuleFields, Module
                     }
                     out.add(LyricsTimingFixer.LyricLine(startMs / 1000.0, lineText, words, isBackground = isBg))
                 }
-                out.takeIf { it.isNotEmpty() }?.let { it to null }
+                if (out.isEmpty()) return@runCatching null
+                val finalLines = if (anyMissingWordEnd) {
+                    LyricsTimingFixer.fixLines(out, LyricsTimingFixer.TimingMode.BALANCED)
+                } else {
+                    out
+                }
+                finalLines to null
             }.getOrNull()
             if (parsed != null) return parsed
         }
